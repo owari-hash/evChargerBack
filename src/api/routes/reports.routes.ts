@@ -9,6 +9,11 @@ import { IdTag } from '../../models/IdTag';
 import { Payment } from '../../models/Payment';
 import { Settlement } from '../../models/Settlement';
 import { Transaction } from '../../models/Transaction';
+import {
+  ReportBankAccount,
+  ReportPreset,
+  ensureDefaultReportBankAccounts,
+} from '../../models/ReportPreset';
 import { resolveSessionPayments, type SessionPaymentInfo } from '../../services/session-payment.service';
 import { maskPhone, resolveSessionDrivers, type SessionDriverInfo } from '../../services/session-driver.service';
 import { asyncHandler, requireAuth, validate } from '../middleware';
@@ -655,5 +660,118 @@ reportsRouter.get(
       },
       sessions,
     });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Persisted Station Groups, Report Presets (meters, owners, recipients) & Bank Accounts
+// ---------------------------------------------------------------------------
+
+reportsRouter.get(
+  '/presets',
+  asyncHandler(async (_req, res) => {
+    await ensureDefaultReportBankAccounts();
+    const [presets, bankAccounts] = await Promise.all([
+      ReportPreset.find().sort({ updatedAt: -1 }).lean(),
+      ReportBankAccount.find().sort({ createdAt: 1 }).lean(),
+    ]);
+    const mapPreset = (p: Record<string, unknown>) => ({
+      ...p,
+      id: String(p._id),
+    });
+    res.json({
+      presets: presets.map(mapPreset),
+      bankAccounts: bankAccounts.map((a) => ({ ...a, id: String(a._id) })),
+    });
+  }),
+);
+
+const upsertPresetSchema = z.object({
+  key: z.string().trim().min(1),
+  name: z.string().trim().optional().default(''),
+  isGroup: z.boolean().optional().default(false),
+  stationIds: z.array(z.string()).optional().default([]),
+  stationOwner: z.string().trim().optional().default(''),
+  siteOwner: z.string().trim().optional().default(''),
+  meters: z.array(z.record(z.string(), z.unknown())).optional().default([]),
+  simCost: z.string().optional().default('5000'),
+  extraCosts: z.array(z.record(z.string(), z.unknown())).optional().default([]),
+  recipients: z.array(z.record(z.string(), z.unknown())).optional().default([]),
+  lastPeriodEnd: z.string().optional(),
+  end: z.string().optional().default(''),
+});
+
+reportsRouter.put(
+  '/presets',
+  validate(upsertPresetSchema, 'body'),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof upsertPresetSchema>;
+    const updatedBy = req.user?.email ?? req.user?.id ?? 'admin';
+    const preset = await ReportPreset.findOneAndUpdate(
+      { key: body.key },
+      {
+        $set: {
+          name: body.name,
+          isGroup: body.isGroup,
+          stationIds: body.stationIds,
+          stationOwner: body.stationOwner,
+          siteOwner: body.siteOwner,
+          meters: body.meters,
+          simCost: body.simCost,
+          extraCosts: body.extraCosts,
+          recipients: body.recipients,
+          ...(body.lastPeriodEnd !== undefined ? { lastPeriodEnd: body.lastPeriodEnd } : {}),
+          end: body.end,
+          updatedBy,
+        },
+      },
+      { upsert: true, new: true },
+    );
+    res.json({ preset });
+  }),
+);
+
+reportsRouter.delete(
+  '/presets/:id',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (isValidObjectId(id)) {
+      await ReportPreset.deleteOne({ $or: [{ _id: id }, { key: id }] });
+    } else {
+      await ReportPreset.deleteOne({ key: id });
+    }
+    res.status(204).end();
+  }),
+);
+
+const createBankAccountSchema = z.object({
+  name: z.string().trim().min(1),
+  bank: z.string().trim().optional().default(''),
+  account: z.string().trim().min(1),
+});
+
+reportsRouter.post(
+  '/bank-accounts',
+  validate(createBankAccountSchema, 'body'),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof createBankAccountSchema>;
+    const updatedBy = req.user?.email ?? req.user?.id ?? 'admin';
+    const doc = await ReportBankAccount.create({
+      name: body.name,
+      bank: body.bank,
+      account: body.account,
+      updatedBy,
+    });
+    res.status(201).json({ bankAccount: doc });
+  }),
+);
+
+reportsRouter.delete(
+  '/bank-accounts/:id',
+  asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (!isValidObjectId(id)) throw badRequest('Invalid bank account id');
+    await ReportBankAccount.deleteOne({ _id: id });
+    res.status(204).end();
   }),
 );
