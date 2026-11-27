@@ -313,6 +313,19 @@ const schema = z.object({
   CSMS_CA_KEY_PATH: z.string().default('./certs/ca.key'),
   CSMS_CA_CERT_PATH: z.string().default('./certs/ca.crt'),
   CSMS_CERT_VALIDITY_DAYS: int(365),
+
+  // ---------- OCPI 2.2.1 eMSP Roaming (charger.mn) ----------
+  OCPI_ENABLED: bool(false),
+  OCPI_BASE_PATH: path('/ocpi'),
+  OCPI_COUNTRY_CODE: text('MN'),
+  OCPI_PARTY_ID: text('EPL'),
+  OCPI_BUSINESS_NAME: text('eplug.mn'),
+  OCPI_BUSINESS_WEBSITE: url('https://eplug.mn'),
+  OCPI_CHARGER_MN_VERSIONS_URL: url('https://ev.charger.mn/ocpi/versions'),
+  OCPI_CHARGER_MN_COUNTRY_CODE: text('MN'),
+  OCPI_CHARGER_MN_PARTY_ID: text('CHR'),
+  OCPI_HTTP_TIMEOUT_MS: int(15_000),
+  OCPI_SYNC_INTERVAL_MS: int(300_000),
 });
 
 const parsed = schema.safeParse(process.env);

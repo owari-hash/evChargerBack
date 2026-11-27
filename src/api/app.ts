@@ -45,6 +45,8 @@ import { feedbackAdminRouter } from './routes/feedback.routes';
 import { partnerRouter } from './routes/partner.routes';
 import { partnerMerchantsRouter } from './routes/partner-merchants.routes';
 import { powerMonitoringRouter } from './routes/powerMonitoring.routes';
+import { ocpiRouter } from './routes/ocpi.routes';
+import { ocpiAdminRouter } from './routes/ocpiAdmin.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -98,6 +100,11 @@ export function createApp(): Express {
   app.use(UPLOADS_URL_PREFIX, express.static(UPLOADS_ROOT));
 
   app.use(express.json({ limit: '2mb' }));
+
+  // OCPI 2.2.1 eMSP public roaming endpoints (e.g. /ocpi/versions, /ocpi/2.2.1/...)
+  if (env.OCPI_ENABLED) {
+    app.use(env.OCPI_BASE_PATH, ocpiRouter);
+  }
 
   // ---- Health & discovery (unauthenticated) ----
 
@@ -190,6 +197,7 @@ export function createApp(): Express {
   api.use('/partner', partnerRouter);
   api.use('/partner-merchants', partnerMerchantsRouter);
   api.use('/power-monitoring', powerMonitoringRouter);
+  api.use('/ocpi', ocpiAdminRouter);
 
   app.use(base || '/', api);
 

@@ -1,0 +1,220 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { env } from '../../config/env';
+import {
+  OcpiCdr,
+  OcpiCommand,
+  OcpiLocation,
+  OcpiSession,
+  OcpiTariff,
+} from '../../models';
+import {
+  CHARGER_MN_CODE,
+  disconnectCredentials,
+  ensureOcpiConnection,
+  ocpiPublicVersionsUrl,
+  performCredentialsHandshake,
+  rotateCredentialsToken,
+  startOcpiSession,
+  stopOcpiSession,
+  syncCdrs,
+  syncLocations,
+  syncSessions,
+  syncTariffs,
+} from '../../services/ocpi.service';
+import { asyncHandler, requireAdmin, requireAuth, requireOperator, validate } from '../middleware';
+
+export const ocpiAdminRouter = Router();
+ocpiAdminRouter.use(requireAuth, requireOperator);
+
+ocpiAdminRouter.get(
+  '/status',
+  asyncHandler(async (_req, res) => {
+    const conn = await ensureOcpiConnection();
+    const [locationsCount, tariffsCount, activeSessionsCount, sessionsCount, cdrsCount, commandsCount] =
+      await Promise.all([
+        OcpiLocation.countDocuments({ connectionCode: CHARGER_MN_CODE }),
+        OcpiTariff.countDocuments({ connectionCode: CHARGER_MN_CODE }),
+        OcpiSession.countDocuments({ connectionCode: CHARGER_MN_CODE, status: 'ACTIVE' }),
+        OcpiSession.countDocuments({ connectionCode: CHARGER_MN_CODE }),
+        OcpiCdr.countDocuments({ connectionCode: CHARGER_MN_CODE }),
+        OcpiCommand.countDocuments({ connectionCode: CHARGER_MN_CODE }),
+      ]);
+
+    const cdrsAgg = await OcpiCdr.aggregate([
+      { $match: { connectionCode: CHARGER_MN_CODE } },
+      {
+        $group: {
+          _id: null,
+          totalEnergy: { $sum: '$totalEnergy' },
+          totalInclVat: { $sum: '$totalCost.incl_vat' },
+        },
+      },
+    ]);
+
+    res.json({
+      enabled: env.OCPI_ENABLED,
+      publicVersionsUrl: ocpiPublicVersionsUrl(),
+      connection: conn.toJSON(),
+      counts: {
+        locations: locationsCount,
+        tariffs: tariffsCount,
+        activeSessions: activeSessionsCount,
+        sessions: sessionsCount,
+        cdrs: cdrsCount,
+        commands: commandsCount,
+      },
+      totals: {
+        energyKwh: Number((cdrsAgg[0]?.totalEnergy ?? 0).toFixed(2)),
+        revenueInclVat: Math.round(cdrsAgg[0]?.totalInclVat ?? 0),
+      },
+    });
+  }),
+);
+
+const handshakeSchema = z.object({
+  tokenA: z.string().min(1, 'Token A is required'),
+  versionsUrl: z.string().url().optional(),
+});
+
+ocpiAdminRouter.post(
+  '/handshake',
+  requireAdmin,
+  validate(handshakeSchema),
+  asyncHandler(async (req, res) => {
+    const conn = await performCredentialsHandshake(req.body.tokenA, req.body.versionsUrl);
+    res.json({ connection: conn.toJSON() });
+  }),
+);
+
+ocpiAdminRouter.post(
+  '/rotate-token',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const conn = await rotateCredentialsToken();
+    res.json({ connection: conn.toJSON() });
+  }),
+);
+
+ocpiAdminRouter.post(
+  '/disconnect',
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    const conn = await disconnectCredentials();
+    res.json({ connection: conn.toJSON() });
+  }),
+);
+
+ocpiAdminRouter.post(
+  '/sync/locations',
+  asyncHandler(async (_req, res) => {
+    res.json(await syncLocations());
+  }),
+);
+
+ocpiAdminRouter.post(
+  '/sync/tariffs',
+  asyncHandler(async (_req, res) => {
+    res.json(await syncTariffs());
+  }),
+);
+
+const syncRangeSchema = z.object({
+  dateFrom: z.string().optional(),
+});
+
+ocpiAdminRouter.post(
+  '/sync/sessions',
+  validate(syncRangeSchema),
+  asyncHandler(async (req, res) => {
+    res.json(await syncSessions(req.body?.dateFrom));
+  }),
+);
+
+ocpiAdminRouter.post(
+  '/sync/cdrs',
+  validate(syncRangeSchema),
+  asyncHandler(async (req, res) => {
+    res.json(await syncCdrs(req.body?.dateFrom));
+  }),
+);
+
+ocpiAdminRouter.get(
+  '/locations',
+  asyncHandler(async (_req, res) => {
+    const items = await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE }).sort({ locationId: 1 }).lean();
+    res.json({ items });
+  }),
+);
+
+ocpiAdminRouter.get(
+  '/tariffs',
+  asyncHandler(async (_req, res) => {
+    const items = await OcpiTariff.find({ connectionCode: CHARGER_MN_CODE }).sort({ tariffId: 1 }).lean();
+    res.json({ items });
+  }),
+);
+
+ocpiAdminRouter.get(
+  '/sessions',
+  asyncHandler(async (_req, res) => {
+    const items = await OcpiSession.find({ connectionCode: CHARGER_MN_CODE })
+      .sort({ lastUpdated: -1 })
+      .limit(100)
+      .lean();
+    res.json({ items });
+  }),
+);
+
+ocpiAdminRouter.get(
+  '/cdrs',
+  asyncHandler(async (_req, res) => {
+    const items = await OcpiCdr.find({ connectionCode: CHARGER_MN_CODE })
+      .sort({ startDateTime: -1 })
+      .limit(100)
+      .lean();
+    res.json({ items });
+  }),
+);
+
+ocpiAdminRouter.get(
+  '/commands',
+  asyncHandler(async (_req, res) => {
+    const items = await OcpiCommand.find({ connectionCode: CHARGER_MN_CODE })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+    res.json({ items });
+  }),
+);
+
+const startCommandSchema = z.object({
+  locationId: z.string().min(1),
+  evseUid: z.string().optional(),
+  connectorId: z.string().optional(),
+  tokenUid: z.string().min(1),
+  contractId: z.string().optional(),
+  authorizationReference: z.string().optional(),
+});
+
+ocpiAdminRouter.post(
+  '/commands/start',
+  validate(startCommandSchema),
+  asyncHandler(async (req, res) => {
+    const cmd = await startOcpiSession(req.body);
+    res.json({ command: cmd.toJSON() });
+  }),
+);
+
+const stopCommandSchema = z.object({
+  sessionId: z.string().min(1),
+});
+
+ocpiAdminRouter.post(
+  '/commands/stop',
+  validate(stopCommandSchema),
+  asyncHandler(async (req, res) => {
+    const cmd = await stopOcpiSession(req.body.sessionId);
+    res.json({ command: cmd.toJSON() });
+  }),
+);

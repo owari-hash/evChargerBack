@@ -6,6 +6,8 @@ import { Reservation } from '../models/Reservation';
 import { connectionManager } from '../ocpp/manager';
 import { Payment } from '../models/Payment';
 import { reconcilePendingPayments } from './payment.service';
+import { OcpiConnection } from '../models/OcpiConnection';
+import { CHARGER_MN_CODE, ocpiTimestamp, syncCdrs, syncLocations, syncSessions, syncTariffs } from './ocpi.service';
 
 let timers: NodeJS.Timeout[] = [];
 
@@ -81,6 +83,29 @@ async function reconcileQpayPayments(): Promise<void> {
   }
 }
 
+/**
+ * Reconcile OCPI 2.2.1 roaming data with charger.mn so missed pushes are recovered
+ * and locations/tariffs stay fresh (at least once per day).
+ */
+async function reconcileOcpiRoaming(): Promise<void> {
+  if (!env.OCPI_ENABLED) return;
+  const conn = await OcpiConnection.findOne({ code: CHARGER_MN_CODE }).lean();
+  if (!conn || conn.status !== 'CONNECTED') return;
+
+  const lookback = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  const dateFrom = ocpiTimestamp(lookback);
+  await syncSessions(dateFrom);
+  await syncCdrs(dateFrom);
+
+  const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+  if (!conn.lastLocationSyncAt || new Date(conn.lastLocationSyncAt).getTime() < dayAgo) {
+    await syncLocations();
+  }
+  if (!conn.lastTariffSyncAt || new Date(conn.lastTariffSyncAt).getTime() < dayAgo) {
+    await syncTariffs();
+  }
+}
+
 export function startMaintenanceJobs(): void {
   const run = (fn: () => Promise<void>, everyMs: number) => {
     const t = setInterval(() => {
@@ -93,6 +118,7 @@ export function startMaintenanceJobs(): void {
   run(sweepOfflineChargePoints, 60_000);
   run(expireReservations, 60_000);
   if (env.QPAY_ENABLED || env.GOLOMT_ENABLED) run(reconcileQpayPayments, 120_000);
+  if (env.OCPI_ENABLED) run(reconcileOcpiRoaming, env.OCPI_SYNC_INTERVAL_MS);
 }
 
 export function stopMaintenanceJobs(): void {
