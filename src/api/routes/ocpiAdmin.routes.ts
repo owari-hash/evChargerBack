@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
+import { notFound } from '../../lib/errors';
 import {
   OcpiCdr,
   OcpiCommand,
@@ -144,6 +145,25 @@ ocpiAdminRouter.get(
   asyncHandler(async (_req, res) => {
     const items = await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE }).sort({ locationId: 1 }).lean();
     res.json({ items });
+  }),
+);
+
+const updateLocationSchema = z.object({
+  customName: z.string().max(120).nullable().optional(),
+});
+
+ocpiAdminRouter.patch(
+  '/locations/:locationId',
+  validate(updateLocationSchema),
+  asyncHandler(async (req, res) => {
+    const trimmed = req.body.customName?.trim() || '';
+    const updated = await OcpiLocation.findOneAndUpdate(
+      { connectionCode: CHARGER_MN_CODE, locationId: req.params.locationId },
+      trimmed ? { $set: { customName: trimmed } } : { $unset: { customName: 1 } },
+      { new: true },
+    ).lean();
+    if (!updated) throw notFound('OCPI location not found');
+    res.json({ location: updated });
   }),
 );
 

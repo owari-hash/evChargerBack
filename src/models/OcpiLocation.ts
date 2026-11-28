@@ -8,6 +8,8 @@ const ocpiLocationSchema = new Schema(
     locationId: { type: String, required: true },
     publish: { type: Boolean, default: true },
     name: { type: String },
+    /** Operator-overridden display name in our system; preserved across OCPI syncs. */
+    customName: { type: String, trim: true },
     address: { type: String },
     city: { type: String },
     country: { type: String },

@@ -61,6 +61,7 @@ interface OcpiEvse {
 export interface RawLocation {
   locationId: string;
   name?: string;
+  customName?: string;
   address?: string;
   city?: string;
   coordinates?: { latitude?: string; longitude?: string };
@@ -209,7 +210,7 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
   return {
     id: stationIdFor(loc.locationId),
     cpId: loc.locationId,
-    name: loc.name?.trim() || loc.locationId,
+    name: loc.customName?.trim() || loc.name?.trim() || loc.locationId,
     description: `${operator} станц`,
     address: [loc.address, loc.city].filter(Boolean).join(', ') || undefined,
     latitude: Number.isFinite(lat) ? lat : undefined,
@@ -290,14 +291,15 @@ async function evseIndexes(locationIds: string[]): Promise<Map<string, { index: 
     connectionCode: CHARGER_MN_CODE,
     locationId: { $in: locationIds },
   })
-    .select('locationId name evses')
+    .select('locationId name customName evses')
     .lean<RawLocation[]>();
   const out = new Map<string, { index: number; name?: string }>();
   for (const loc of locs) {
-    out.set(loc.locationId, { index: 0, name: loc.name });
+    const displayName = loc.customName?.trim() || loc.name;
+    out.set(loc.locationId, { index: 0, name: displayName });
     (loc.evses ?? [])
       .filter((e) => e.status !== 'REMOVED')
-      .forEach((e, i) => out.set(`${loc.locationId}/${e.uid}`, { index: i + 1, name: loc.name }));
+      .forEach((e, i) => out.set(`${loc.locationId}/${e.uid}`, { index: i + 1, name: displayName }));
   }
   return out;
 }
