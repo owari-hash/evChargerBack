@@ -11,8 +11,22 @@ import {
   OcpiTariff,
   type OcpiConnectionDoc,
 } from '../models';
+import type { OcpiCommandDoc } from '../models/OcpiCommand';
+import { debit, findWallet, isInternalTag, resolveWalletOwnerForIdTag } from './wallet.service';
 
 export const CHARGER_MN_CODE = 'charger_mn';
+
+/**
+ * The driver API's `transactionId` for a roaming session. Native transactions
+ * are positive counters, so roaming ones are negative: `-4471` for charger.mn
+ * session "4471", or a negative 31-bit hash when the id is not a number.
+ */
+export function ocpiDriverTxId(sessionId: string): number {
+  if (/^\d{1,15}$/.test(sessionId) && Number(sessionId) > 0) return -Number(sessionId);
+  let h = 0;
+  for (const ch of sessionId) h = (Math.imul(h, 31) + ch.charCodeAt(0)) | 0;
+  return -((Math.abs(h) % 2_000_000_000) + 1);
+}
 
 /** OCPI 2.2.1 UTC timestamp without milliseconds: YYYY-MM-DDTHH:mm:ssZ */
 export function ocpiTimestamp(date: Date = new Date()): string {
@@ -493,6 +507,7 @@ export async function upsertOcpiSession(
       $set: {
         countryCode: String(s.country_code ?? fallbackCountry),
         partyId: String(s.party_id ?? fallbackParty),
+        driverTxId: ocpiDriverTxId(sessionId),
         startDateTime: s.start_date_time ? new Date(String(s.start_date_time)) : undefined,
         endDateTime: s.end_date_time ? new Date(String(s.end_date_time)) : undefined,
         kwh: typeof s.kwh === 'number' ? s.kwh : Number(s.kwh ?? 0),
@@ -547,6 +562,57 @@ export async function upsertOcpiCdr(
     },
     { upsert: true, new: true },
   );
+
+  await billOcpiCdr(c);
+}
+
+/**
+ * Charge a roaming CDR to the wallet of the driver whose tag started it.
+ * Idempotent: charger.mn retries pushes and the reconciler re-pulls CDRs, but
+ * the ledger's idempotency key lets each CDR debit the wallet once. Never
+ * throws, so a billing problem cannot make us refuse charger.mn's push.
+ */
+async function billOcpiCdr(c: Record<string, unknown>): Promise<void> {
+  if (!env.WALLET_ENABLED) return;
+  const cdrId = String(c.id ?? '');
+  const token = (c.cdr_token ?? {}) as { uid?: string; party_id?: string };
+  const idTag = token.uid ? String(token.uid) : '';
+  // Only sessions our own drivers started are ours to bill.
+  if (!cdrId || !idTag || (token.party_id && token.party_id !== env.OCPI_PARTY_ID)) return;
+
+  const cost = c.total_cost as { incl_vat?: number } | undefined;
+  const amount = Math.round(Number(cost?.incl_vat ?? 0));
+  if (!Number.isFinite(amount) || amount <= 0) return;
+
+  const sessionId = c.session_id ? String(c.session_id) : cdrId;
+  const kwh = Number(c.total_energy ?? 0).toFixed(2);
+  try {
+    if (await isInternalTag(idTag)) return;
+    const owner = await resolveWalletOwnerForIdTag(idTag);
+    if (!owner || owner.ownerType === 'CLIENT') return;
+
+    // Same rule as native sessions: never take a wallet below zero.
+    const wallet = await findWallet(owner);
+    const debitAmount = Math.min(amount, Math.max(0, wallet?.balance ?? 0));
+    if (debitAmount <= 0) {
+      logger.warn({ cdrId, idTag, amount }, 'OCPI CDR: wallet empty, nothing debited');
+      return;
+    }
+    await debit(
+      owner,
+      debitAmount,
+      'CHARGE',
+      {
+        description: `charger.mn цэнэглэлт #${sessionId} · ${kwh} кВт·ц`,
+        idempotencyKey: `ocpi-cdr:${cdrId}`,
+        transactionId: ocpiDriverTxId(sessionId),
+        idTag,
+      },
+      { allowNegative: false },
+    );
+  } catch (err) {
+    logger.error({ err: (err as Error).message, cdrId, idTag }, 'OCPI CDR: wallet debit failed');
+  }
 }
 
 export async function syncSessions(dateFrom?: string): Promise<{ count: number }> {
@@ -749,13 +815,14 @@ export async function handleSessionPatch(
 export async function handleCommandResult(
   commandId: string,
   body: { result?: string; message?: Array<{ text?: string }> },
-): Promise<void> {
+): Promise<OcpiCommandDoc | null> {
   const cmd = await OcpiCommand.findOne({ commandId });
-  if (!cmd) return;
+  if (!cmd) return null;
   const result = body.result ?? 'FAILED';
   cmd.asyncResult = result;
   cmd.status = result as typeof cmd.status;
   if (body.message?.[0]?.text) cmd.message = body.message[0].text;
   cmd.asyncReceivedAt = new Date();
   await cmd.save();
+  return cmd;
 }

@@ -24,6 +24,16 @@ import { connectionManager } from '../ocpp/manager';
 import { issueEBarimtForTransaction } from '../services/ebarimt.service';
 import { estimateMinutesToFull } from './charge-estimate';
 import {
+  getPartnerSession,
+  getPartnerStation,
+  hasActivePartnerSession,
+  isPartnerStationId,
+  isPartnerTxId,
+  listPartnerSessions,
+  listPartnerStations,
+  stopPartnerSession,
+} from './partner';
+import {
   CONNECTOR_TYPES,
   type ChargingSession,
   type ConnectorStatus,
@@ -335,14 +345,15 @@ export async function listStations(
   const origin =
     query.lat !== undefined && query.lng !== undefined ? { lat: query.lat, lng: query.lng } : undefined;
 
-  const stations = chargePoints
-    .map((cp) =>
-      toStation(
-        cp,
-        connectors.filter((c) => String(c.chargePointId) === String(cp._id)),
-        resolveFeePercent(cp, cp.clientId ? clientFee.get(String(cp.clientId)) : null),
-      ),
-    )
+  const ownStations = chargePoints.map((cp) =>
+    toStation(
+      cp,
+      connectors.filter((c) => String(c.chargePointId) === String(cp._id)),
+      resolveFeePercent(cp, cp.clientId ? clientFee.get(String(cp.clientId)) : null),
+    ),
+  );
+  // charger.mn's roaming stations sit on the same map, in the same shape.
+  const stations = [...ownStations, ...(await listPartnerStations())]
     .map((station) => {
       if (!origin || station.latitude === undefined || station.longitude === undefined) {
         return station;
@@ -370,6 +381,7 @@ export async function listStations(
 
 /** A station by either identifier — the ObjectId or the OCPP name. */
 export async function getStation(idOrCpId: string): Promise<Station | null> {
+  if (isPartnerStationId(idOrCpId)) return getPartnerStation(idOrCpId);
   const cp = await findChargePoint(idOrCpId);
   if (!cp) return null;
   const raw = cp.toObject() as unknown as RawChargePoint;
@@ -605,11 +617,15 @@ export async function listSessionsForIdTag(
   // An account whose tag has not been issued yet has no history.
   if (!idTag) return [];
   try {
-    const rows = await Transaction.find({ idTag })
-      .sort({ startTimestamp: -1 })
-      .limit(limit)
-      .lean<RawTransaction[]>();
-    return await Promise.all(rows.map(toSession).map(withEstimate));
+    const [rows, partner] = await Promise.all([
+      Transaction.find({ idTag }).sort({ startTimestamp: -1 }).limit(limit).lean<RawTransaction[]>(),
+      listPartnerSessions(idTag, limit),
+    ]);
+    const own = await Promise.all(rows.map(toSession).map(withEstimate));
+    // Roaming sessions interleave with our own by start time.
+    return [...own, ...partner]
+      .sort((a, b) => b.startTimestamp.localeCompare(a.startTimestamp))
+      .slice(0, limit);
   } catch (err) {
     driverLogger.warn({ err, idTag }, 'failed to load transactions');
     return [];
@@ -645,6 +661,7 @@ export async function decorateSessions(sessions: ChargingSession[]): Promise<Cha
 }
 
 export async function getTransaction(id: number): Promise<ChargingSession | null> {
+  if (isPartnerTxId(id)) return getPartnerSession(id);
   const tx = await Transaction.findById(id).lean<RawTransaction>();
   return tx ? withEstimate(toSession(tx)) : null;
 }
@@ -926,7 +943,7 @@ export async function remoteStart(
   if (!connectionManager.isOnline(cp.cpId)) {
     throw new DriverError(503, 'Станц холбогдохгүй байна. Түр хүлээгээд дахин оролдоно уу.');
   }
-  if (await Transaction.exists({ idTag, status: 'Active' })) {
+  if ((await Transaction.exists({ idTag, status: 'Active' })) || (await hasActivePartnerSession(idTag))) {
     throw new DriverError(409, 'Танд цэнэглэлт явж байна. Эхлээд дуусгана уу.');
   }
   if (env.WALLET_ENABLED) {
@@ -1016,6 +1033,7 @@ export async function remoteStart(
 }
 
 export async function remoteStop(transactionId: number, issuedBy: string): Promise<{ status: string }> {
+  if (isPartnerTxId(transactionId)) return stopPartnerSession(transactionId);
   const tx = await Transaction.findById(transactionId);
   if (!tx) throw notFound('Transaction not found');
   if (tx.status !== 'Active') return { status: 'AlreadyStopped' };

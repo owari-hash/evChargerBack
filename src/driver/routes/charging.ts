@@ -38,6 +38,7 @@ import { stationQuerySchema } from '../validation';
 import { isInternalTag } from '../../services/wallet.service';
 import { bus } from '../../realtime/events';
 import { getWatch, startWatch, stopWatch } from '../station-watch';
+import { isPartnerStationId, isPartnerTxId, startPartnerSession } from '../partner';
 import {
   checkTopUp,
   createTopUp,
@@ -131,7 +132,8 @@ stationRoutes.get(
     const station = await getStation(req.params.id!);
     if (!station) throw notFound(STATION_NOT_FOUND);
     // Lets a client decide whether to offer "start charging" before trying it.
-    return { station, demo: false, remoteStartEnabled: env.ENABLE_REMOTE_START };
+    // Partner stations can only be started remotely, so for them it is always on.
+    return { station, demo: false, remoteStartEnabled: station.partner || env.ENABLE_REMOTE_START };
   }),
 );
 
@@ -245,6 +247,8 @@ stationRoutes.post(
     if (!parsed.success) {
       throw new DriverError(400, 'Тэмдэглэсэн талбаруудаа шалгана уу', fieldErrors(parsed.error));
     }
+    // Partner stations have no scan holds; their own status says who has a gun.
+    if (isPartnerStationId(req.params.id)) return { held: true };
     const idTag = user.idTag ?? (await ensureChargeTag(user));
     if (!idTag) return { held: false };
     return { held: await holdConnector(req.params.id!, parsed.data.connectorId, idTag) };
@@ -258,6 +262,7 @@ stationRoutes.post(
     const user = await requireUser(req);
     const parsed = holdSchema.safeParse(req.body ?? {});
     if (!parsed.success || !user.idTag) return { released: false };
+    if (isPartnerStationId(req.params.id)) return { released: true };
     await releaseConnectorHold(req.params.id!, parsed.data.connectorId, user.idTag);
     return { released: true };
   }),
@@ -278,8 +283,11 @@ stationRoutes.post(
   '/:id/start',
   route(async (req) => {
     const user = await requireUser(req);
+    const partner = isPartnerStationId(req.params.id);
 
-    if (!env.ENABLE_REMOTE_START) {
+    // ENABLE_REMOTE_START governs our own network; partner stations are only
+    // ever started remotely, over OCPI.
+    if (!partner && !env.ENABLE_REMOTE_START) {
       throw forbidden(
         'Энэ сүлжээнд алсаас эхлүүлэх боломж идэвхгүй байна. Цэнэглэлтийг станц дээр нь эхлүүлнэ үү.',
       );
@@ -297,6 +305,9 @@ stationRoutes.post(
     if (!idTag) {
       throw badRequest('Цэнэглэх эрх олгож чадсангүй. Түр хүлээгээд дахин оролдоно уу.');
     }
+
+    // charger.mn bills and receipts these charges itself, so no e-barimt choice.
+    if (partner) return startPartnerSession(req.params.id!, idTag, parsed.data.connectorId);
 
     // A company receipt needs a real TIN; checked now, not after the charge,
     // when the driver has already driven off.
@@ -350,11 +361,14 @@ sessionRoutes.get(
   }),
 );
 
+/** Native transactions are positive; partner (charger.mn) sessions negative. */
 function transactionIdOf(raw: string | undefined, message: string): number {
   const id = Number(raw);
-  if (!Number.isInteger(id) || id <= 0) throw badRequest(message);
+  if (!Number.isInteger(id) || id === 0) throw badRequest(message);
   return id;
 }
+
+const PARTNER_UNSUPPORTED = 'Түнш станцын цэнэглэлтэд энэ үйлдэл боломжгүй';
 
 sessionRoutes.post(
   '/:id/stop',
@@ -393,6 +407,8 @@ sessionRoutes.post(
       throw forbidden('Энэ цэнэглэлт өөр бүртгэлд хамаарна');
     }
 
+    // charger.mn releases the gun itself when the session ends.
+    if (isPartnerTxId(transactionId)) return { status: 'NotSupported' };
     const { status } = await unlockSessionConnector(transactionId, issuer(user));
     return { status };
   }),
@@ -417,6 +433,8 @@ sessionRoutes.post(
     if (!user.idTag || user.idTag !== owned.idTag) {
       throw forbidden('Энэ цэнэглэлт өөр бүртгэлд хамаарна');
     }
+
+    if (isPartnerTxId(transactionId)) throw badRequest(PARTNER_UNSUPPORTED);
 
     const parsed = ebarimtSchema.safeParse(req.body ?? {});
     if (!parsed.success) throw badRequest('Тэмдэглэсэн талбаруудаа шалгана уу');

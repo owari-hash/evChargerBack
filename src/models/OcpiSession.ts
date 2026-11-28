@@ -6,6 +6,11 @@ const ocpiSessionSchema = new Schema(
     countryCode: { type: String, required: true, default: 'MN' },
     partyId: { type: String, required: true, default: 'CHR' },
     sessionId: { type: String, required: true },
+    /**
+     * The id the driver API shows this session under, as `transactionId`.
+     * Always negative so it never collides with a native OCPP transaction id.
+     */
+    driverTxId: { type: Number, index: true },
     startDateTime: { type: Date },
     endDateTime: { type: Date },
     kwh: { type: Number, default: 0 },

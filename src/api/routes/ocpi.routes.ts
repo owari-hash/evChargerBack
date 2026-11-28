@@ -18,6 +18,7 @@ import {
   verifyIncomingOcpiToken,
 } from '../../services/ocpi.service';
 import { asyncHandler } from '../middleware';
+import { notifyPartnerStartFailed } from '../../driver/partner';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -189,7 +190,8 @@ ocpiRouter.post(
   '/2.2.1/emsp/commands/:commandType/:commandId',
   requireOcpiAuth(false),
   asyncHandler(async (req, res) => {
-    await handleCommandResult(String(req.params.commandId), req.body ?? {});
+    const cmd = await handleCommandResult(String(req.params.commandId), req.body ?? {});
+    await notifyPartnerStartFailed(cmd);
     ocpiSuccess(req, res);
   }),
 );

@@ -76,6 +76,10 @@ export interface Station {
   vendor?: string;
   model?: string;
   tags: string[];
+  /** Roaming stations only: run by a partner network (e.g. charger.mn), started over OCPI. */
+  partner?: boolean;
+  /** Roaming stations only: the partner network's name. */
+  operator?: string;
   isOnline: boolean;
   lastSeenAt?: string;
   connectors: StationConnector[];
