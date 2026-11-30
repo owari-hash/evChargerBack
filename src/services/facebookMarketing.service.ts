@@ -151,6 +151,7 @@ export async function generateFacebookPostWithGemini(params: {
 
   const { GoogleGenAI } = await import('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
+  const aiBeta = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
 
   const toneText =
     params.tone === 'professional'
@@ -201,7 +202,7 @@ ${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''
   let imageFilename: string | undefined;
 
   if (params.generateImage !== false) {
-    const imgInteraction = await createWithFallback(ai, IMAGE_MODELS, {
+    const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
       response_modalities: ['image'],
       input: imagePrompt,
       store: false,
@@ -237,6 +238,7 @@ export async function regeneratePostImage(postId: string): Promise<FacebookPostD
   const apiKey = await resolveGeminiKey();
   const { GoogleGenAI } = await import('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
+  const aiBeta = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
 
   const prompt =
     post.imagePrompt ||
