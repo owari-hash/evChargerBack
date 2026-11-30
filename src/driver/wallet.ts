@@ -59,9 +59,10 @@ export function walletConfig(): WalletConfig {
     requireBalanceToStart: env.WALLET_REQUIRE_BALANCE_TO_START,
     allowNegative: false,
     topUpEnabled: env.QPAY_ENABLED,
-    cardTopUpEnabled: env.GOLOMT_ENABLED,
-    savedCardsEnabled: env.GOLOMT_ENABLED && env.GOLOMT_TOKEN_ENABLED,
-    socialPayEnabled: env.GOLOMT_ENABLED,
+    // Temporarily disabled SocialPay & Card payments
+    cardTopUpEnabled: false,
+    savedCardsEnabled: false,
+    socialPayEnabled: false,
     tokiEnabled: env.TOKI_ENABLED,
   };
 }
