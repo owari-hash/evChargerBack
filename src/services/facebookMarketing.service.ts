@@ -237,14 +237,13 @@ export async function regeneratePostImage(postId: string): Promise<FacebookPostD
 
   const apiKey = await resolveGeminiKey();
   const { GoogleGenAI } = await import('@google/genai');
-  const ai = new GoogleGenAI({ apiKey });
   const aiBeta = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
 
   const prompt =
     post.imagePrompt ||
     `Photorealistic commercial photograph of a modern electric car fast charging at a sleek emerald-green Eplug charging station, clean modern lighting, no text.`;
 
-  const imgInteraction = await createWithFallback(ai, IMAGE_MODELS, {
+  const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
     response_modalities: ['image'],
     input: prompt,
     store: false,
