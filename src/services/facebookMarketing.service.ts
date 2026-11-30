@@ -8,6 +8,7 @@ import { UPLOADS_ROOT, uploadUrl } from '../lib/uploads';
 import { ChargePoint } from '../models/ChargePoint';
 import { FacebookConfig, type FacebookConfigDoc } from '../models/FacebookConfig';
 import { FacebookPost, type FacebookPostDoc } from '../models/FacebookPost';
+import { FacebookInteraction } from '../models/FacebookInteraction';
 import { connectionManager } from '../ocpp/manager';
 
 const FACEBOOK_UPLOADS_DIR = path.join(UPLOADS_ROOT, 'facebook');
@@ -55,10 +56,19 @@ export async function ensureFacebookConfig(): Promise<FacebookConfigDoc> {
     doc = await FacebookConfig.create({
       _id: 'default',
       n8nSecret: randomBytes(16).toString('hex'),
+      metaVerifyToken: randomBytes(12).toString('hex'),
     });
-  } else if (!doc.n8nSecret) {
-    doc.n8nSecret = randomBytes(16).toString('hex');
-    await doc.save();
+  } else {
+    let dirty = false;
+    if (!doc.n8nSecret) {
+      doc.n8nSecret = randomBytes(16).toString('hex');
+      dirty = true;
+    }
+    if (!doc.metaVerifyToken) {
+      doc.metaVerifyToken = randomBytes(12).toString('hex');
+      dirty = true;
+    }
+    if (dirty) await doc.save();
   }
   return doc;
 }
@@ -505,4 +515,346 @@ export function startFacebookAutoPostScheduler(): void {
     }
   }, 60_000);
   schedulerTimer.unref();
+}
+
+// ---------------------------------------------------------------------------
+// AI Comment Auto-Reply, Messenger Bot, Insights & New Station Event Post
+// ---------------------------------------------------------------------------
+
+export async function generateAiSupportReply(
+  channel: 'COMMENT' | 'MESSENGER',
+  incomingText: string,
+  senderName?: string,
+): Promise<string> {
+  const apiKey = await resolveGeminiKey();
+  const cfg = await ensureFacebookConfig();
+  const networkContext = await loadNetworkContext();
+
+  const { GoogleGenAI } = await import('@google/genai');
+  const ai = new GoogleGenAI({ apiKey });
+
+  const prompt = `Чи Eplug (https://eplug.mn) цахилгаан машины цэнэглэх сүлжээний найрсаг хэрэглэгчийн туслах байна.
+Брэндийн мэдээлэл: ${cfg.brandContext}
+Бодит сүлжээний мэдээлэл:
+${networkContext}
+
+Суваг: ${channel === 'COMMENT' ? 'Facebook постын сэтгэгдэл (богино, тодорхой 1-2 өгүүлбэрээр хариул)' : 'Facebook Messenger чат (тодорхой, найрсаг 2-4 өгүүлбэрээр хариул)'}
+${senderName ? `Хэрэглэгч: ${senderName}` : ''}
+Хэрэглэгчийн бичсэн зүйл: "${incomingText}"
+
+Зөвхөн Монгол хэлээр шууд хариулах текстийг буцаа (JSON эсвэл илүү тайлбар битгий бич). Хэрэв мэдээлэл тодорхойгүй бол https://eplug.mn сайт руу орж шууд газрын зураг болон тариф харахыг зөвлө.`;
+
+  const res = await createWithFallback(ai, TEXT_MODELS, {
+    input: prompt,
+    store: false,
+  });
+  return (res.output_text ?? '').trim() || 'Сайн байна уу! Дэлгэрэнгүй мэдээлэл болон ойролцоох станцуудыг https://eplug.mn сайтаас шууд хараарай ⚡';
+}
+
+async function replyToComment(commentId: string, message: string, pageAccessToken: string): Promise<void> {
+  const res = await fetch(
+    `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(commentId)}/comments?access_token=${encodeURIComponent(pageAccessToken)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Comment reply failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+}
+
+async function replyToMessenger(recipientId: string, text: string, pageAccessToken: string): Promise<void> {
+  const res = await fetch(
+    `https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages?access_token=${encodeURIComponent(pageAccessToken)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientId },
+        message: { text },
+      }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Messenger reply failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+}
+
+export async function handleFacebookWebhookPayload(payload: {
+  object?: string;
+  entry?: Array<{
+    id?: string;
+    changes?: Array<{
+      field?: string;
+      value?: {
+        item?: string;
+        verb?: string;
+        comment_id?: string;
+        post_id?: string;
+        message?: string;
+        from?: { id?: string; name?: string };
+      };
+    }>;
+    messaging?: Array<{
+      sender?: { id?: string };
+      recipient?: { id?: string };
+      message?: { mid?: string; text?: string; is_echo?: boolean };
+    }>;
+  }>;
+}): Promise<{ processed: number }> {
+  if (payload.object !== 'page') return { processed: 0 };
+
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken +geminiApiKey');
+  if (!cfg?.pageId || !cfg.pageAccessToken) return { processed: 0 };
+
+  let processed = 0;
+
+  for (const entry of payload.entry ?? []) {
+    // 1. Page feed comments
+    if (cfg.autoReplyComments) {
+      for (const change of entry.changes ?? []) {
+        const v = change.value;
+        if (
+          change.field !== 'feed' ||
+          v?.item !== 'comment' ||
+          v?.verb !== 'add' ||
+          !v.comment_id ||
+          !v.message?.trim()
+        ) {
+          continue;
+        }
+        // Never reply to our own Page comments
+        if (v.from?.id === cfg.pageId) continue;
+        if (await FacebookInteraction.exists({ externalId: v.comment_id })) continue;
+
+        try {
+          const replyText = await generateAiSupportReply('COMMENT', v.message, v.from?.name);
+          await replyToComment(v.comment_id, replyText, cfg.pageAccessToken);
+          await FacebookInteraction.create({
+            channel: 'COMMENT',
+            externalId: v.comment_id,
+            senderId: v.from?.id,
+            senderName: v.from?.name,
+            fbPostId: v.post_id,
+            incomingText: v.message,
+            replyText,
+            status: 'REPLIED',
+          });
+          processed += 1;
+        } catch (err) {
+          await FacebookInteraction.create({
+            channel: 'COMMENT',
+            externalId: v.comment_id,
+            senderId: v.from?.id,
+            senderName: v.from?.name,
+            fbPostId: v.post_id,
+            incomingText: v.message,
+            status: 'FAILED',
+            error: err instanceof Error ? err.message : String(err),
+          }).catch(() => undefined);
+        }
+      }
+    }
+
+    // 2. Messenger DMs
+    if (cfg.autoReplyMessenger) {
+      for (const msgEvent of entry.messaging ?? []) {
+        const senderId = msgEvent.sender?.id;
+        const text = msgEvent.message?.text?.trim();
+        const mid = msgEvent.message?.mid;
+        if (!senderId || !text || !mid || msgEvent.message?.is_echo || senderId === cfg.pageId) {
+          continue;
+        }
+        if (await FacebookInteraction.exists({ externalId: mid })) continue;
+
+        try {
+          const replyText = await generateAiSupportReply('MESSENGER', text);
+          await replyToMessenger(senderId, replyText, cfg.pageAccessToken);
+          await FacebookInteraction.create({
+            channel: 'MESSENGER',
+            externalId: mid,
+            senderId,
+            incomingText: text,
+            replyText,
+            status: 'REPLIED',
+          });
+          processed += 1;
+        } catch (err) {
+          await FacebookInteraction.create({
+            channel: 'MESSENGER',
+            externalId: mid,
+            senderId,
+            incomingText: text,
+            status: 'FAILED',
+            error: err instanceof Error ? err.message : String(err),
+          }).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  return { processed };
+}
+
+export async function syncAndReplyRecentComments(): Promise<{ checkedPosts: number; replied: number }> {
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken');
+  if (!cfg?.pageId || !cfg.pageAccessToken) {
+    throw badRequest('Facebook Page ID болон Page Access Token тохируулаагүй байна.');
+  }
+
+  const published = await FacebookPost.find({
+    status: 'PUBLISHED',
+    fbPostId: { $exists: true, $ne: '' },
+  })
+    .sort({ publishedAt: -1 })
+    .limit(10)
+    .lean();
+
+  let replied = 0;
+  for (const post of published) {
+    if (!post.fbPostId) continue;
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(post.fbPostId)}/comments?fields=id,message,from&limit=25&access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+    );
+    if (!res.ok) continue;
+    const data = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id: string; message?: string; from?: { id?: string; name?: string } }>;
+    };
+
+    for (const c of data.data ?? []) {
+      if (!c.id || !c.message?.trim() || c.from?.id === cfg.pageId) continue;
+      if (await FacebookInteraction.exists({ externalId: c.id })) continue;
+
+      try {
+        const replyText = await generateAiSupportReply('COMMENT', c.message, c.from?.name);
+        await replyToComment(c.id, replyText, cfg.pageAccessToken);
+        await FacebookInteraction.create({
+          channel: 'COMMENT',
+          externalId: c.id,
+          senderId: c.from?.id,
+          senderName: c.from?.name,
+          fbPostId: post.fbPostId,
+          incomingText: c.message,
+          replyText,
+          status: 'REPLIED',
+        });
+        replied += 1;
+      } catch (err) {
+        await FacebookInteraction.create({
+          channel: 'COMMENT',
+          externalId: c.id,
+          senderId: c.from?.id,
+          senderName: c.from?.name,
+          fbPostId: post.fbPostId,
+          incomingText: c.message,
+          status: 'FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        }).catch(() => undefined);
+      }
+    }
+  }
+
+  return { checkedPosts: published.length, replied };
+}
+
+export async function syncFacebookInsights(): Promise<{
+  page: { name?: string; fanCount: number; followersCount: number } | null;
+  totals: { likes: number; comments: number; shares: number };
+}> {
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken');
+  if (!cfg?.pageId || !cfg.pageAccessToken) {
+    return { page: null, totals: { likes: 0, comments: 0, shares: 0 } };
+  }
+
+  let page: { name?: string; fanCount: number; followersCount: number } | null = null;
+  try {
+    const pageRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(cfg.pageId)}?fields=name,fan_count,followers_count&access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+    );
+    if (pageRes.ok) {
+      const p = (await pageRes.json()) as {
+        name?: string;
+        fan_count?: number;
+        followers_count?: number;
+      };
+      page = {
+        name: p.name,
+        fanCount: p.fan_count ?? 0,
+        followersCount: p.followers_count ?? p.fan_count ?? 0,
+      };
+    }
+  } catch {
+    // ignore transient Graph API errors
+  }
+
+  const published = await FacebookPost.find({
+    status: 'PUBLISHED',
+    fbPostId: { $exists: true, $ne: '' },
+  })
+    .sort({ publishedAt: -1 })
+    .limit(20);
+
+  let totalLikes = 0;
+  let totalComments = 0;
+  let totalShares = 0;
+
+  for (const post of published) {
+    if (!post.fbPostId) continue;
+    try {
+      const res = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(post.fbPostId)}?fields=likes.summary(true),comments.summary(true),shares&access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+      );
+      if (res.ok) {
+        const d = (await res.json()) as {
+          likes?: { summary?: { total_count?: number } };
+          comments?: { summary?: { total_count?: number } };
+          shares?: { count?: number };
+        };
+        const likes = d.likes?.summary?.total_count ?? 0;
+        const comments = d.comments?.summary?.total_count ?? 0;
+        const shares = d.shares?.count ?? 0;
+        post.metrics = { likes, comments, shares, syncedAt: new Date() };
+        await post.save();
+      }
+    } catch {
+      // keep existing metrics
+    }
+    totalLikes += post.metrics?.likes ?? 0;
+    totalComments += post.metrics?.comments ?? 0;
+    totalShares += post.metrics?.shares ?? 0;
+  }
+
+  return {
+    page,
+    totals: { likes: totalLikes, comments: totalComments, shares: totalShares },
+  };
+}
+
+export async function notifyNewStationOnFacebook(station: {
+  cpId: string;
+  name?: string;
+  address?: string;
+  showOnKiosk?: boolean;
+}): Promise<void> {
+  if (station.showOnKiosk === false) return;
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken +geminiApiKey');
+  if (!cfg?.autoPostOnNewStation || !cfg.pageId || !cfg.pageAccessToken) return;
+  if (!cfg.geminiApiKey && !env.GEMINI_API_KEY) return;
+
+  const title = station.name?.trim() || station.cpId;
+  const topic = `Шинэ цэнэглэх станц нээгдлээ: ${title}${station.address ? ` (${station.address})` : ''}`;
+
+  const draft = await generateFacebookPostWithGemini({
+    topic,
+    customPrompt: `Шинээр нээгдсэн "${title}" станцыг жолооч нарт зарлаж, байршил болон https://eplug.mn дээрээс сул эсэхийг шууд харах боломжтойг онцол.`,
+    tone: 'promo',
+    generateImage: true,
+    source: 'ADMIN_GEMINI',
+    createdBy: 'new-station-event',
+  });
+  await publishToFacebookPage(String(draft._id));
 }

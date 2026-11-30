@@ -3,19 +3,55 @@ import { z } from 'zod';
 import { env } from '../../config/env';
 import { notFound, unauthorized } from '../../lib/errors';
 import { FacebookConfig } from '../../models/FacebookConfig';
+import { FacebookInteraction } from '../../models/FacebookInteraction';
 import { FacebookPost } from '../../models/FacebookPost';
 import {
   buildN8nWorkflowTemplate,
   ensureFacebookConfig,
   generateFacebookPostWithGemini,
+  handleFacebookWebhookPayload,
   publishToFacebookPage,
   regeneratePostImage,
   resolvePageAccessToken,
+  syncAndReplyRecentComments,
+  syncFacebookInsights,
   triggerN8nWebhook,
 } from '../../services/facebookMarketing.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
 
 export const facebookRouter = Router();
+
+/**
+ * Meta Page Webhook verification (hub.mode=subscribe & hub.verify_token).
+ */
+facebookRouter.get(
+  '/webhook',
+  asyncHandler(async (req, res) => {
+    const mode = req.query['hub.mode'];
+    const token = req.query['hub.verify_token'];
+    const challenge = req.query['hub.challenge'];
+
+    const cfg = await ensureFacebookConfig();
+    if (mode === 'subscribe' && token && token === cfg.metaVerifyToken) {
+      res.status(200).send(String(challenge ?? ''));
+      return;
+    }
+    res.status(403).send('Forbidden');
+  }),
+);
+
+/**
+ * Meta Page Webhook receiver for Feed comments & Messenger messages.
+ */
+facebookRouter.post(
+  '/webhook',
+  asyncHandler(async (req, res) => {
+    // Respond 200 immediately as required by Meta Webhooks, process in background.
+    const payload = req.body as Parameters<typeof handleFacebookWebhookPayload>[0];
+    void handleFacebookWebhookPayload(payload).catch(() => undefined);
+    res.status(200).send('EVENT_RECEIVED');
+  }),
+);
 
 /**
  * Endpoint called by n8n's Schedule Trigger or external automation.
@@ -82,7 +118,11 @@ const updateConfigSchema = z.object({
   geminiApiKey: z.string().trim().max(300).optional(),
   n8nWebhookUrl: z.string().trim().max(500).optional(),
   n8nSecret: z.string().trim().max(120).optional(),
+  metaVerifyToken: z.string().trim().max(120).optional(),
   autoPostEnabled: z.boolean().optional(),
+  autoReplyComments: z.boolean().optional(),
+  autoReplyMessenger: z.boolean().optional(),
+  autoPostOnNewStation: z.boolean().optional(),
   scheduleMode: z.enum(['OFF', 'DAILY', 'WEEKLY']).optional(),
   scheduleHour: z.number().int().min(0).max(23).optional(),
   defaultTone: z.string().trim().max(40).optional(),
@@ -108,7 +148,11 @@ facebookRouter.put(
     if (body.geminiApiKey) $set.geminiApiKey = body.geminiApiKey;
     if (body.n8nWebhookUrl !== undefined) $set.n8nWebhookUrl = body.n8nWebhookUrl;
     if (body.n8nSecret) $set.n8nSecret = body.n8nSecret;
+    if (body.metaVerifyToken) $set.metaVerifyToken = body.metaVerifyToken;
     if (body.autoPostEnabled !== undefined) $set.autoPostEnabled = body.autoPostEnabled;
+    if (body.autoReplyComments !== undefined) $set.autoReplyComments = body.autoReplyComments;
+    if (body.autoReplyMessenger !== undefined) $set.autoReplyMessenger = body.autoReplyMessenger;
+    if (body.autoPostOnNewStation !== undefined) $set.autoPostOnNewStation = body.autoPostOnNewStation;
     if (body.scheduleMode !== undefined) $set.scheduleMode = body.scheduleMode;
     if (body.scheduleHour !== undefined) $set.scheduleHour = body.scheduleHour;
     if (body.defaultTone !== undefined) $set.defaultTone = body.defaultTone;
@@ -134,6 +178,32 @@ facebookRouter.get(
     res.json({
       items: items.map((p) => ({ ...p, id: String(p._id) })),
     });
+  }),
+);
+
+facebookRouter.get(
+  '/insights',
+  asyncHandler(async (_req, res) => {
+    const insights = await syncFacebookInsights();
+    res.json(insights);
+  }),
+);
+
+facebookRouter.get(
+  '/interactions',
+  asyncHandler(async (_req, res) => {
+    const items = await FacebookInteraction.find().sort({ createdAt: -1 }).limit(50).lean();
+    res.json({
+      items: items.map((i) => ({ ...i, id: String(i._id) })),
+    });
+  }),
+);
+
+facebookRouter.post(
+  '/sync-comments',
+  asyncHandler(async (_req, res) => {
+    const result = await syncAndReplyRecentComments();
+    res.json(result);
   }),
 );
 

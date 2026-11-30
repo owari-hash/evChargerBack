@@ -9,7 +9,11 @@ const facebookConfigSchema = new Schema(
     geminiApiKey: { type: String, select: false, default: '' },
     n8nWebhookUrl: { type: String, trim: true, default: '' },
     n8nSecret: { type: String, trim: true, default: '' },
+    metaVerifyToken: { type: String, trim: true, default: '' },
     autoPostEnabled: { type: Boolean, default: false },
+    autoReplyComments: { type: Boolean, default: false },
+    autoReplyMessenger: { type: Boolean, default: false },
+    autoPostOnNewStation: { type: Boolean, default: false },
     scheduleMode: {
       type: String,
       enum: ['OFF', 'DAILY', 'WEEKLY'],

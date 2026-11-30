@@ -16,6 +16,7 @@ import { REGISTRATION_STATUSES } from '../../models/enums';
 import { connectionManager } from '../../ocpp/manager';
 import { connectorQrUrl } from '../../services/connector.service';
 import { validateTariffZones } from '../../services/pricing.service';
+import { notifyNewStationOnFacebook } from '../../services/facebookMarketing.service';
 import {
   asyncHandler,
   paginate,
@@ -206,6 +207,13 @@ chargePointsRouter.post(
       { $setOnInsert: { chargePointId: cp._id, connectorId: 0 } },
       { upsert: true },
     );
+
+    void notifyNewStationOnFacebook({
+      cpId: cp.cpId,
+      name: cp.name ?? undefined,
+      address: cp.address ?? undefined,
+      showOnKiosk: cp.showOnKiosk,
+    }).catch(() => undefined);
 
     const [client, linkedClients] = await Promise.all([
       clientSummary(cp.clientId),

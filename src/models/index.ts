@@ -33,6 +33,7 @@ export * from './StationInputTelemetry';
 export * from './PowerAlert';
 export * from './FacebookConfig';
 export * from './FacebookPost';
+export * from './FacebookInteraction';
 export * from './OcpiConnection';
 export * from './OcpiLocation';
 export * from './OcpiTariff';

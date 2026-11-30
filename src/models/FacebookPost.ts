@@ -24,6 +24,12 @@ const facebookPostSchema = new Schema(
     error: { type: String },
     publishedAt: { type: Date },
     createdBy: { type: String },
+    metrics: {
+      likes: { type: Number, default: 0 },
+      comments: { type: Number, default: 0 },
+      shares: { type: Number, default: 0 },
+      syncedAt: { type: Date },
+    },
   },
   {
     timestamps: true,
