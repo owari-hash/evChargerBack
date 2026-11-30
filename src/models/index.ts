@@ -31,6 +31,8 @@ export * from './PartnerRefreshToken';
 export * from './PartnerApiLog';
 export * from './StationInputTelemetry';
 export * from './PowerAlert';
+export * from './FacebookConfig';
+export * from './FacebookPost';
 export * from './OcpiConnection';
 export * from './OcpiLocation';
 export * from './OcpiTariff';

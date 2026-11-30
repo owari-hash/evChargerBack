@@ -1,0 +1,395 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { env } from '../config/env';
+import { badRequest, notFound } from '../lib/errors';
+import { UPLOADS_ROOT, uploadUrl } from '../lib/uploads';
+import { ChargePoint } from '../models/ChargePoint';
+import { FacebookConfig, type FacebookConfigDoc } from '../models/FacebookConfig';
+import { FacebookPost, type FacebookPostDoc } from '../models/FacebookPost';
+import { connectionManager } from '../ocpp/manager';
+
+const FACEBOOK_UPLOADS_DIR = path.join(UPLOADS_ROOT, 'facebook');
+const GRAPH_API_VERSION = 'v21.0';
+const TEXT_MODEL = 'gemini-4-hydrogen';
+const IMAGE_MODEL = 'gemini-nano-banana-2.1';
+
+function ensureUploadDir() {
+  if (!existsSync(FACEBOOK_UPLOADS_DIR)) {
+    mkdirSync(FACEBOOK_UPLOADS_DIR, { recursive: true });
+  }
+}
+
+export async function ensureFacebookConfig(): Promise<FacebookConfigDoc> {
+  let doc = await FacebookConfig.findById('default');
+  if (!doc) {
+    doc = await FacebookConfig.create({
+      _id: 'default',
+      n8nSecret: randomBytes(16).toString('hex'),
+    });
+  } else if (!doc.n8nSecret) {
+    doc.n8nSecret = randomBytes(16).toString('hex');
+    await doc.save();
+  }
+  return doc;
+}
+
+async function resolveGeminiKey(): Promise<string> {
+  const doc = await FacebookConfig.findById('default').select('+geminiApiKey').lean();
+  const key = doc?.geminiApiKey?.trim() || env.GEMINI_API_KEY?.trim() || '';
+  if (!key) {
+    throw badRequest('GEMINI_API_KEY тохируулаагүй байна. Facebook тохиргоо эсвэл .env дээр оруулна уу.');
+  }
+  return key;
+}
+
+async function loadNetworkContext(): Promise<string> {
+  const [totalStations, sampleStations] = await Promise.all([
+    ChargePoint.countDocuments({ showOnKiosk: { $ne: false } }),
+    ChargePoint.find({ showOnKiosk: { $ne: false } })
+      .select('cpId name address tariffPerKwh tariffZones')
+      .limit(8)
+      .lean(),
+  ]);
+
+  const onlineCount = connectionManager.size;
+  const stationNames = sampleStations
+    .map((s) => `${s.name || s.cpId}${s.address ? ` (${s.address})` : ''}`)
+    .join(', ');
+
+  return [
+    `Нийт станцын тоо: ${totalStations}`,
+    `Одоо онлайн байгаа станц: ${onlineCount}`,
+    stationNames ? `Станцуудын жишээ: ${stationNames}` : '',
+    'Вэбсайт: https://eplug.mn',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function saveBase64Image(base64Data: string, mimeType = 'image/png'): { filename: string; url: string } {
+  ensureUploadDir();
+  const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? '.jpg' : mimeType.includes('webp') ? '.webp' : '.png';
+  const filename = `${Date.now()}-${randomBytes(6).toString('hex')}${ext}`;
+  const fullPath = path.join(FACEBOOK_UPLOADS_DIR, filename);
+  writeFileSync(fullPath, Buffer.from(base64Data, 'base64'));
+  return {
+    filename,
+    url: uploadUrl('facebook', filename),
+  };
+}
+
+function extractImageFromInteraction(interaction: unknown): { data: string; mimeType: string } | null {
+  const anyInt = interaction as {
+    output_image?: { data?: string; mime_type?: string } | null;
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; data?: string; mime_type?: string }>;
+    }>;
+  };
+
+  if (anyInt?.output_image?.data) {
+    return {
+      data: anyInt.output_image.data,
+      mimeType: anyInt.output_image.mime_type || 'image/png',
+    };
+  }
+
+  for (const step of anyInt?.steps ?? []) {
+    if (step.type === 'model_output') {
+      for (const c of step.content ?? []) {
+        if (c.type === 'image' && c.data) {
+          return { data: c.data, mimeType: c.mime_type || 'image/png' };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export async function generateFacebookPostWithGemini(params: {
+  topic: string;
+  customPrompt?: string;
+  tone?: string;
+  generateImage?: boolean;
+  createdBy?: string;
+  source?: 'ADMIN_GEMINI' | 'N8N';
+}): Promise<FacebookPostDoc> {
+  const apiKey = await resolveGeminiKey();
+  const cfg = await ensureFacebookConfig();
+  const networkContext = await loadNetworkContext();
+
+  const { GoogleGenAI } = await import('@google/genai');
+  const ai = new GoogleGenAI({ apiKey });
+
+  const toneText =
+    params.tone === 'professional'
+      ? 'мэргэжлийн, итгэл төрүүлэхүйц'
+      : params.tone === 'promo'
+      ? 'урамшуулал, уриалга шингэсэн анхаарал татахуйц'
+      : 'найрсаг, цэвэрхэн, орчин үеийн';
+
+  const textPrompt = `Чи Eplug (https://eplug.mn) цахилгаан машины цэнэглэх сүлжээний сошиал медиа маркетер байна.
+Брэндийн мэдээлэл: ${cfg.brandContext}
+Бодит сүлжээний мэдээлэл:
+${networkContext}
+
+Сэдэв: ${params.topic}
+${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''}
+Өнгө аяс: ${toneText}
+
+Дараах JSON форматаар ЗӨВХӨН цэвэр JSON буцаа (markdown код блок битгий тавь):
+{
+  "caption": "Монгол хэл дээрх сонирхолтой, зөв найруулгатай Facebook пост текст (2-4 богино догол мөр, товч emoji, төгсгөлд нь #Eplug #ЦахилгаанМашин #EV #Улаанбаатар зэрэг 3-5 hashtag болон eplug.mn холбоос)",
+  "imagePrompt": "Detailed English prompt for a sleek, photorealistic, high-contrast promotional visual of a modern electric vehicle fast charging at an Eplug emerald-green and dark-slate station in Ulaanbaatar, no text overlay, 16:9 commercial photography"
+}`;
+
+  const textInteraction = await ai.interactions.create({
+    model: TEXT_MODEL,
+    input: textPrompt,
+    store: false,
+  });
+
+  const rawText = (textInteraction.output_text ?? '').trim();
+  const cleanedJson = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  let caption = rawText;
+  let imagePrompt = `Photorealistic commercial photograph of a modern electric SUV charging at a sleek emerald-green and dark-slate EV fast charging station at dusk in Ulaanbaatar, glowing LED indicators, clean minimalist composition, no text.`;
+
+  try {
+    const parsed = JSON.parse(cleanedJson) as { caption?: string; imagePrompt?: string };
+    if (parsed.caption) caption = parsed.caption.trim();
+    if (parsed.imagePrompt) imagePrompt = parsed.imagePrompt.trim();
+  } catch {
+    // Keep rawText as caption if model returned plain text
+  }
+
+  let imageUrl: string | undefined;
+  let imageFilename: string | undefined;
+
+  if (params.generateImage !== false) {
+    const imgInteraction = await ai.interactions.create({
+      model: IMAGE_MODEL,
+      response_modalities: ['image'],
+      input: imagePrompt,
+      store: false,
+    });
+
+    const img = extractImageFromInteraction(imgInteraction);
+    if (img) {
+      const saved = saveBase64Image(img.data, img.mimeType);
+      imageUrl = saved.url;
+      imageFilename = saved.filename;
+    }
+  }
+
+  const post = await FacebookPost.create({
+    topic: params.topic,
+    prompt: params.customPrompt,
+    caption,
+    imagePrompt,
+    imageUrl,
+    imageFilename,
+    status: 'DRAFT',
+    source: params.source ?? 'ADMIN_GEMINI',
+    createdBy: params.createdBy,
+  });
+
+  return post;
+}
+
+export async function regeneratePostImage(postId: string): Promise<FacebookPostDoc> {
+  const post = await FacebookPost.findById(postId);
+  if (!post) throw notFound('Facebook post not found');
+
+  const apiKey = await resolveGeminiKey();
+  const { GoogleGenAI } = await import('@google/genai');
+  const ai = new GoogleGenAI({ apiKey });
+
+  const prompt =
+    post.imagePrompt ||
+    `Photorealistic commercial photograph of a modern electric car fast charging at a sleek emerald-green Eplug charging station, clean modern lighting, no text.`;
+
+  const imgInteraction = await ai.interactions.create({
+    model: IMAGE_MODEL,
+    response_modalities: ['image'],
+    input: prompt,
+    store: false,
+  });
+
+  const img = extractImageFromInteraction(imgInteraction);
+  if (!img) {
+    throw badRequest('Gemini AI зураг үүсгэж чадсангүй');
+  }
+
+  const saved = saveBase64Image(img.data, img.mimeType);
+  post.imageUrl = saved.url;
+  post.imageFilename = saved.filename;
+  await post.save();
+  return post;
+}
+
+export async function publishToFacebookPage(postId: string): Promise<FacebookPostDoc> {
+  const post = await FacebookPost.findById(postId);
+  if (!post) throw notFound('Facebook post not found');
+
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken');
+  if (!cfg?.pageId || !cfg.pageAccessToken) {
+    throw badRequest('Facebook Page ID болон Page Access Token тохируулаагүй байна.');
+  }
+
+  try {
+    let res: Response;
+
+    if (post.imageFilename && existsSync(path.join(FACEBOOK_UPLOADS_DIR, post.imageFilename))) {
+      const imgBuffer = readFileSync(path.join(FACEBOOK_UPLOADS_DIR, post.imageFilename));
+      const ext = path.extname(post.imageFilename).toLowerCase();
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+      const form = new FormData();
+      form.append('source', new Blob([imgBuffer], { type: mime }), post.imageFilename);
+      form.append('caption', post.caption);
+      form.append('published', 'true');
+
+      res = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(cfg.pageId)}/photos?access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+        { method: 'POST', body: form },
+      );
+    } else {
+      res = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(cfg.pageId)}/feed?access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: post.caption }),
+        },
+      );
+    }
+
+    const body = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      post_id?: string;
+      error?: { message?: string };
+    };
+
+    if (!res.ok) {
+      const msg = body.error?.message || `Facebook Graph API алдаа (${res.status})`;
+      post.status = 'FAILED';
+      post.error = msg;
+      await post.save();
+      throw badRequest(msg);
+    }
+
+    const fbId = body.post_id || body.id || '';
+    post.status = 'PUBLISHED';
+    post.fbPostId = fbId;
+    post.fbPermalink = fbId ? `https://www.facebook.com/${fbId}` : undefined;
+    post.publishedAt = new Date();
+    post.error = undefined;
+    await post.save();
+
+    cfg.lastPublishedAt = new Date();
+    await cfg.save();
+
+    return post;
+  } catch (err) {
+    if (post.status !== 'FAILED') {
+      post.status = 'FAILED';
+      post.error = err instanceof Error ? err.message : String(err);
+      await post.save();
+    }
+    throw err;
+  }
+}
+
+export async function triggerN8nWebhook(postId: string): Promise<{ ok: boolean; status: number }> {
+  const post = await FacebookPost.findById(postId);
+  if (!post) throw notFound('Facebook post not found');
+
+  const cfg = await ensureFacebookConfig();
+  if (!cfg.n8nWebhookUrl) {
+    throw badRequest('n8n Webhook URL тохируулаагүй байна.');
+  }
+
+  const res = await fetch(cfg.n8nWebhookUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(cfg.n8nSecret ? { 'x-eplug-secret': cfg.n8nSecret } : {}),
+    },
+    body: JSON.stringify({
+      event: 'eplug.facebook.post',
+      postId: String(post._id),
+      topic: post.topic,
+      caption: post.caption,
+      imageUrl: post.imageUrl,
+      status: post.status,
+      createdAt: post.createdAt,
+    }),
+  });
+
+  if (!res.ok) {
+    throw badRequest(`n8n webhook алдаа буцаалаа (${res.status})`);
+  }
+
+  return { ok: true, status: res.status };
+}
+
+export function buildN8nWorkflowTemplate(apiBaseUrl: string, n8nSecret: string) {
+  const cleanBase = apiBaseUrl.replace(/\/+$/, '');
+  return {
+    name: 'Eplug — Gemini AI Auto Facebook Post',
+    nodes: [
+      {
+        parameters: {
+          rule: {
+            interval: [{ field: 'days', daysInterval: 1, triggerAtHour: 10 }],
+          },
+        },
+        name: 'Daily Schedule (10:00)',
+        type: 'n8n-nodes-base.scheduleTrigger',
+        typeVersion: 1.2,
+        position: [260, 300],
+      },
+      {
+        parameters: {
+          method: 'POST',
+          url: `${cleanBase}/api/facebook/n8n/auto-post`,
+          sendHeaders: true,
+          headerParameters: {
+            parameters: [
+              { name: 'x-eplug-secret', value: n8nSecret },
+              { name: 'Content-Type', value: 'application/json' },
+            ],
+          },
+          sendBody: true,
+          specifyBody: 'json',
+          jsonBody: JSON.stringify(
+            {
+              topic: 'Цахилгаан машин цэнэглэх зөвлөгөө ба Eplug сүлжээний мэдээлэл',
+              tone: 'friendly',
+              publishImmediately: true,
+            },
+            null,
+            2,
+          ),
+        },
+        name: 'Eplug Gemini AI + Facebook Publish',
+        type: 'n8n-nodes-base.httpRequest',
+        typeVersion: 4.2,
+        position: [540, 300],
+      },
+    ],
+    connections: {
+      'Daily Schedule (10:00)': {
+        main: [[{ node: 'Eplug Gemini AI + Facebook Publish', type: 'main', index: 0 }]],
+      },
+    },
+    active: false,
+    settings: { executionOrder: 'v1' },
+  };
+}
