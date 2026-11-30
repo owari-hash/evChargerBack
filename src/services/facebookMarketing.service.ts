@@ -12,8 +12,36 @@ import { connectionManager } from '../ocpp/manager';
 
 const FACEBOOK_UPLOADS_DIR = path.join(UPLOADS_ROOT, 'facebook');
 const GRAPH_API_VERSION = 'v21.0';
-const TEXT_MODEL = 'gemini-4-hydrogen';
-const IMAGE_MODEL = 'gemini-nano-banana-2.1';
+const TEXT_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const IMAGE_MODELS = ['gemini-nano-banana-2.1', 'gemini-3.1-flash-lite-image', 'gemini-3-pro-image'] as const;
+
+function isTransientGeminiError(err: unknown): boolean {
+  const anyErr = err as { status?: number; statusCode?: number; message?: string };
+  const code = anyErr?.status ?? anyErr?.statusCode;
+  if (code === 503 || code === 429 || code === 500) return true;
+  const msg = String(anyErr?.message ?? '');
+  return /high demand|unavailable|503|429|rate limit|overloaded/i.test(msg);
+}
+
+async function createWithFallback(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ai: any,
+  models: readonly string[],
+  params: Record<string, unknown>,
+) {
+  let lastErr: unknown;
+  for (const model of models) {
+    try {
+      return await ai.interactions.create({ ...params, model });
+    } catch (err) {
+      lastErr = err;
+      logger.warn({ model, err: err instanceof Error ? err.message : String(err) }, 'Gemini model attempt failed');
+      if (!isTransientGeminiError(err)) throw err;
+    }
+  }
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  throw badRequest(`Gemini AI түр ачаалалтай байна, дахин оролдоно уу. (${msg.slice(0, 120)})`);
+}
 
 function ensureUploadDir() {
   if (!existsSync(FACEBOOK_UPLOADS_DIR)) {
@@ -146,8 +174,7 @@ ${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''
   "imagePrompt": "Detailed English prompt for a sleek, photorealistic, high-contrast promotional visual of a modern electric vehicle fast charging at an Eplug emerald-green and dark-slate station in Ulaanbaatar, no text overlay, 16:9 commercial photography"
 }`;
 
-  const textInteraction = await ai.interactions.create({
-    model: TEXT_MODEL,
+  const textInteraction = await createWithFallback(ai, TEXT_MODELS, {
     input: textPrompt,
     store: false,
   });
@@ -174,8 +201,7 @@ ${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''
   let imageFilename: string | undefined;
 
   if (params.generateImage !== false) {
-    const imgInteraction = await ai.interactions.create({
-      model: IMAGE_MODEL,
+    const imgInteraction = await createWithFallback(ai, IMAGE_MODELS, {
       response_modalities: ['image'],
       input: imagePrompt,
       store: false,
@@ -216,8 +242,7 @@ export async function regeneratePostImage(postId: string): Promise<FacebookPostD
     post.imagePrompt ||
     `Photorealistic commercial photograph of a modern electric car fast charging at a sleek emerald-green Eplug charging station, clean modern lighting, no text.`;
 
-  const imgInteraction = await ai.interactions.create({
-    model: IMAGE_MODEL,
+  const imgInteraction = await createWithFallback(ai, IMAGE_MODELS, {
     response_modalities: ['image'],
     input: prompt,
     store: false,
