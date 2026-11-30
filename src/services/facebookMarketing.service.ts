@@ -13,8 +13,24 @@ import { connectionManager } from '../ocpp/manager';
 
 const FACEBOOK_UPLOADS_DIR = path.join(UPLOADS_ROOT, 'facebook');
 const GRAPH_API_VERSION = 'v21.0';
-const TEXT_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
-const IMAGE_MODELS = ['gemini-nano-banana-2.1', 'gemini-3.1-flash-image', 'gemini-3.1-flash-lite-image', 'gemini-3-pro-image'] as const;
+const TEXT_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-argon',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+] as const;
+const IMAGE_MODELS = [
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-lite-image',
+  'gemini-3.1-flash-image',
+  'gemini-3-pro-image',
+  'gemini-2.5-flash-image',
+] as const;
 
 function isTransientGeminiError(err: unknown): boolean {
   const anyErr = err as { status?: number; statusCode?: number; message?: string };
