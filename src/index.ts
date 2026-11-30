@@ -10,6 +10,7 @@ import { attachNotificationSocketServer } from './realtime/notification-socket';
 import { startStationWatchers } from './driver/station-watch';
 import { connectionManager } from './ocpp/manager';
 import { startMaintenanceJobs, stopMaintenanceJobs } from './services/maintenance.service';
+import { startFacebookAutoPostScheduler } from './services/facebookMarketing.service';
 import { ensureDefaultQpayMerchantConfig } from './models';
 import { normalizeNegativeWallets } from './services/wallet.service';
 
@@ -67,6 +68,7 @@ async function main(): Promise<void> {
   attachNotificationSocketServer(server);
   startMaintenanceJobs();
   startStationWatchers();
+  startFacebookAutoPostScheduler();
 
   server.listen(env.HTTP_PORT, env.HTTP_HOST, () => {
     const scheme = env.TLS_ENABLED ? 'https' : 'http';

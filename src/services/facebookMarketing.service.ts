@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { env } from '../config/env';
+import { logger } from '../lib/logger';
 import { badRequest, notFound } from '../lib/errors';
 import { UPLOADS_ROOT, uploadUrl } from '../lib/uploads';
 import { ChargePoint } from '../models/ChargePoint';
@@ -392,4 +393,68 @@ export function buildN8nWorkflowTemplate(apiBaseUrl: string, n8nSecret: string) 
     active: false,
     settings: { executionOrder: 'v1' },
   };
+}
+
+const AUTO_TOPICS = [
+  'Шөнийн хямдралтай цэнэглэлтийн тариф (00:00–06:00)',
+  'Eplug 120kW+ хурдан цэнэглэгчийн давуу тал ба байршил',
+  'Цахилгаан машины батерейг зөв арчлах 3 зөвлөгөө',
+  'QPay болон Toki ашиглан хялбар цэнэглэх заавар',
+  'Өвлийн улиралд цахилгаан машин цэнэглэхэд анхаарах зүйлс',
+];
+
+let schedulerTimer: NodeJS.Timeout | null = null;
+let schedulerRunning = false;
+
+function mnDateParts(now = new Date()) {
+  const mn = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+  return {
+    dateKey: mn.toISOString().slice(0, 10),
+    hour: mn.getUTCHours(),
+  };
+}
+
+export function startFacebookAutoPostScheduler(): void {
+  if (schedulerTimer) return;
+  schedulerTimer = setInterval(async () => {
+    if (schedulerRunning) return;
+    schedulerRunning = true;
+    try {
+      const cfg = await FacebookConfig.findById('default').select('+pageAccessToken +geminiApiKey');
+      if (!cfg || !cfg.autoPostEnabled || cfg.scheduleMode === 'OFF') return;
+      if (!cfg.pageId || !cfg.pageAccessToken) return;
+      if (!cfg.geminiApiKey && !env.GEMINI_API_KEY) return;
+
+      const now = new Date();
+      const { dateKey, hour } = mnDateParts(now);
+      if (hour !== (cfg.scheduleHour ?? 10)) return;
+
+      if (cfg.lastPublishedAt) {
+        const lastKey = mnDateParts(cfg.lastPublishedAt).dateKey;
+        if (lastKey === dateKey) return;
+        if (cfg.scheduleMode === 'WEEKLY') {
+          const diffDays = (now.getTime() - cfg.lastPublishedAt.getTime()) / (1000 * 60 * 60 * 24);
+          if (diffDays < 6.5) return;
+        }
+      }
+
+      const dayIndex = Math.floor(now.getTime() / (1000 * 60 * 60 * 24)) % AUTO_TOPICS.length;
+      const topic = AUTO_TOPICS[dayIndex]!;
+
+      logger.info({ topic, scheduleMode: cfg.scheduleMode }, 'running built-in Facebook AI auto-post');
+      const draft = await generateFacebookPostWithGemini({
+        topic,
+        tone: cfg.defaultTone || 'friendly',
+        generateImage: true,
+        source: 'ADMIN_GEMINI',
+        createdBy: 'auto-scheduler',
+      });
+      await publishToFacebookPage(String(draft._id));
+    } catch (err) {
+      logger.warn({ err: err instanceof Error ? err.message : err }, 'Facebook auto-post tick failed');
+    } finally {
+      schedulerRunning = false;
+    }
+  }, 60_000);
+  schedulerTimer.unref();
 }
