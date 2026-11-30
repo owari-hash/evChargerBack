@@ -109,6 +109,8 @@ facebookRouter.get('/media/:filename', (req, res) => {
     res.status(404).end();
     return;
   }
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(filePath);
 });
 
