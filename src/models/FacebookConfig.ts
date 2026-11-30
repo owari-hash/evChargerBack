@@ -7,6 +7,8 @@ const facebookConfigSchema = new Schema(
     pageName: { type: String, trim: true, default: 'Eplug.mn' },
     pageAccessToken: { type: String, select: false, default: '' },
     geminiApiKey: { type: String, select: false, default: '' },
+    cloudflareAccountId: { type: String, trim: true, default: '' },
+    cloudflareApiToken: { type: String, select: false, default: '' },
     n8nWebhookUrl: { type: String, trim: true, default: '' },
     n8nSecret: { type: String, trim: true, default: '' },
     metaVerifyToken: { type: String, trim: true, default: '' },
@@ -36,6 +38,7 @@ const facebookConfigSchema = new Schema(
         ret.id = ret._id;
         delete ret.pageAccessToken;
         delete ret.geminiApiKey;
+        delete ret.cloudflareApiToken;
         delete ret.__v;
         return ret;
       },

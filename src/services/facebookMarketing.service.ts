@@ -105,6 +105,75 @@ async function resolveGeminiKey(): Promise<string> {
   return key;
 }
 
+async function resolveCloudflareCredentials(): Promise<{ accountId: string; apiToken: string } | null> {
+  const doc = await FacebookConfig.findById('default').select('+cloudflareApiToken').lean();
+  const accountId = doc?.cloudflareAccountId?.trim() || env.CLOUDFLARE_ACCOUNT_ID?.trim() || '';
+  const apiToken = doc?.cloudflareApiToken?.trim() || env.CLOUDFLARE_API_TOKEN?.trim() || '';
+  if (!accountId || !apiToken) return null;
+  return { accountId, apiToken };
+}
+
+async function generateImageWithCloudflare(
+  prompt: string,
+  accountId: string,
+  apiToken: string,
+): Promise<{ data: string; mimeType: string }> {
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ prompt, steps: 4 }),
+      signal: AbortSignal.timeout(25_000),
+    },
+  );
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    result?: { image?: string };
+    errors?: Array<{ message?: string }>;
+  };
+
+  if (!res.ok || !payload.success || !payload.result?.image) {
+    const errMsg = payload.errors?.[0]?.message || `HTTP ${res.status}`;
+    throw badRequest(`Cloudflare Workers AI зураг үүсгэж чадсангүй: ${errMsg}`);
+  }
+
+  return { data: payload.result.image, mimeType: 'image/jpeg' };
+}
+
+async function generateMarketingImage(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  aiBeta: any,
+  prompt: string,
+): Promise<{ url: string; filename: string } | null> {
+  const cf = await resolveCloudflareCredentials();
+  if (cf) {
+    try {
+      const img = await generateImageWithCloudflare(prompt, cf.accountId, cf.apiToken);
+      return saveBase64Image(img.data, img.mimeType);
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Cloudflare Workers AI image generation failed; falling back to Gemini',
+      );
+    }
+  }
+
+  const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
+    response_modalities: ['image'],
+    input: prompt,
+    store: false,
+  });
+
+  const img = extractImageFromInteraction(imgInteraction);
+  if (!img) return null;
+  return saveBase64Image(img.data, img.mimeType);
+}
+
 async function loadNetworkContext(): Promise<string> {
   const [totalStations, sampleStations] = await Promise.all([
     ChargePoint.countDocuments({ showOnKiosk: { $ne: false } }),
@@ -241,23 +310,16 @@ ${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''
 
   if (params.generateImage !== false) {
     try {
-      const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
-        response_modalities: ['image'],
-        input: imagePrompt,
-        store: false,
-      });
-
-      const img = extractImageFromInteraction(imgInteraction);
-      if (img) {
-        const saved = saveBase64Image(img.data, img.mimeType);
+      const saved = await generateMarketingImage(aiBeta, imagePrompt);
+      if (saved) {
         imageUrl = saved.url;
         imageFilename = saved.filename;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      logger.warn({ err: msg }, 'Gemini image generation failed; keeping text draft');
+      logger.warn({ err: msg }, 'Image generation failed; keeping text draft');
       imageError = /limit:\s*0|free tier|429/i.test(msg)
-        ? 'Зураг үүсгэж чадсангүй: Gemini API Free Tier дээр зураг үүсгэх эрх (0/day) хязгаартай байна. Google AI Studio дээр Billing идэвхжүүлнэ үү.'
+        ? 'Зураг үүсгэж чадсангүй: Gemini Free Tier дээр зураг үүсгэх эрх (0/day) хязгаартай байна. Тохиргоо хэсэгт Cloudflare Workers AI эсвэл Gemini Billing холбоно уу.'
         : `Зураг үүсгэж чадсангүй: ${msg.slice(0, 140)}`;
     }
   }
@@ -350,20 +412,14 @@ export async function regeneratePostImage(postId: string): Promise<FacebookPostD
     post.imagePrompt ||
     `Photorealistic commercial photograph of a modern electric car fast charging at a sleek emerald-green Eplug charging station, clean modern lighting, no text.`;
 
-  const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
-    response_modalities: ['image'],
-    input: prompt,
-    store: false,
-  });
-
-  const img = extractImageFromInteraction(imgInteraction);
-  if (!img) {
-    throw badRequest('Gemini AI зураг үүсгэж чадсангүй');
+  const saved = await generateMarketingImage(aiBeta, prompt);
+  if (!saved) {
+    throw badRequest('AI зураг үүсгэж чадсангүй');
   }
 
-  const saved = saveBase64Image(img.data, img.mimeType);
   post.imageUrl = saved.url;
   post.imageFilename = saved.filename;
+  post.error = undefined;
   await post.save();
   return post;
 }

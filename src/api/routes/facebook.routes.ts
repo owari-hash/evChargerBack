@@ -101,13 +101,17 @@ facebookRouter.get(
   asyncHandler(async (_req, res) => {
     const cfg = await ensureFacebookConfig();
     const withSecrets = await FacebookConfig.findById('default')
-      .select('+pageAccessToken +geminiApiKey')
+      .select('+pageAccessToken +geminiApiKey +cloudflareApiToken')
       .lean();
 
     res.json({
       config: cfg.toJSON(),
       hasPageToken: Boolean(withSecrets?.pageAccessToken?.trim()),
       hasGeminiKey: Boolean(withSecrets?.geminiApiKey?.trim() || env.GEMINI_API_KEY?.trim()),
+      hasCloudflareAi: Boolean(
+        (withSecrets?.cloudflareAccountId?.trim() || env.CLOUDFLARE_ACCOUNT_ID?.trim()) &&
+          (withSecrets?.cloudflareApiToken?.trim() || env.CLOUDFLARE_API_TOKEN?.trim()),
+      ),
     });
   }),
 );
@@ -117,6 +121,8 @@ const updateConfigSchema = z.object({
   pageName: z.string().trim().max(120).optional(),
   pageAccessToken: z.string().trim().max(1000).optional(),
   geminiApiKey: z.string().trim().max(300).optional(),
+  cloudflareAccountId: z.string().trim().max(120).optional(),
+  cloudflareApiToken: z.string().trim().max(300).optional(),
   n8nWebhookUrl: z.string().trim().max(500).optional(),
   n8nSecret: z.string().trim().max(120).optional(),
   metaVerifyToken: z.string().trim().max(120).optional(),
@@ -147,6 +153,8 @@ facebookRouter.put(
         : body.pageAccessToken;
     }
     if (body.geminiApiKey) $set.geminiApiKey = body.geminiApiKey;
+    if (body.cloudflareAccountId !== undefined) $set.cloudflareAccountId = body.cloudflareAccountId;
+    if (body.cloudflareApiToken) $set.cloudflareApiToken = body.cloudflareApiToken;
     if (body.n8nWebhookUrl !== undefined) $set.n8nWebhookUrl = body.n8nWebhookUrl;
     if (body.n8nSecret) $set.n8nSecret = body.n8nSecret;
     if (body.metaVerifyToken) $set.metaVerifyToken = body.metaVerifyToken;
@@ -161,13 +169,17 @@ facebookRouter.put(
 
     const updated = await FacebookConfig.findByIdAndUpdate('default', { $set }, { new: true });
     const withSecrets = await FacebookConfig.findById('default')
-      .select('+pageAccessToken +geminiApiKey')
+      .select('+pageAccessToken +geminiApiKey +cloudflareApiToken')
       .lean();
 
     res.json({
       config: updated?.toJSON(),
       hasPageToken: Boolean(withSecrets?.pageAccessToken?.trim()),
       hasGeminiKey: Boolean(withSecrets?.geminiApiKey?.trim() || env.GEMINI_API_KEY?.trim()),
+      hasCloudflareAi: Boolean(
+        (withSecrets?.cloudflareAccountId?.trim() || env.CLOUDFLARE_ACCOUNT_ID?.trim()) &&
+          (withSecrets?.cloudflareApiToken?.trim() || env.CLOUDFLARE_API_TOKEN?.trim()),
+      ),
     });
   }),
 );

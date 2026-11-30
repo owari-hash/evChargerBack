@@ -271,6 +271,9 @@ const schema = z.object({
   // ---------- AI assistant (/app-api/assistant) — kiosk + app chat widget ----------
   /** Google Gemini — tried first when set (has a free tier). */
   GEMINI_API_KEY: optRaw,
+  /** Cloudflare Workers AI (optional free image generation fallback via FLUX.1 schnell). */
+  CLOUDFLARE_ACCOUNT_ID: opt,
+  CLOUDFLARE_API_TOKEN: optRaw,
   /** Anthropic Claude — used only when GEMINI_API_KEY is unset. */
   ANTHROPIC_API_KEY: optRaw,
   /** Overrides the default model for whichever provider is active. */
