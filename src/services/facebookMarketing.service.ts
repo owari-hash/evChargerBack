@@ -33,11 +33,18 @@ async function createWithFallback(
   let lastErr: unknown;
   for (const model of models) {
     try {
-      return await ai.interactions.create({ ...params, model });
+      return await Promise.race([
+        ai.interactions.create({ ...params, model }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Model ${model} timed out after 25s`)), 25_000),
+        ),
+      ]);
     } catch (err) {
       lastErr = err;
       logger.warn({ model, err: err instanceof Error ? err.message : String(err) }, 'Gemini model attempt failed');
-      if (!isTransientGeminiError(err)) throw err;
+      if (!isTransientGeminiError(err) && !(err instanceof Error && err.message.includes('timed out'))) {
+        throw err;
+      }
     }
   }
   const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
@@ -145,6 +152,121 @@ function extractImageFromInteraction(interaction: unknown): { data: string; mime
   }
 
   return null;
+}
+
+export async function startFacebookPostGeneration(params: {
+  topic: string;
+  customPrompt?: string;
+  tone?: string;
+  generateImage?: boolean;
+  createdBy?: string;
+  source?: 'ADMIN_GEMINI' | 'N8N';
+}): Promise<FacebookPostDoc> {
+  // Validate Gemini key upfront before returning 202
+  await resolveGeminiKey();
+
+  const post = await FacebookPost.create({
+    topic: params.topic,
+    prompt: params.customPrompt,
+    caption: 'Gemini AI бэлдэж байна...',
+    status: 'GENERATING',
+    source: params.source ?? 'ADMIN_GEMINI',
+    createdBy: params.createdBy,
+  });
+
+  void (async () => {
+    try {
+      const apiKey = await resolveGeminiKey();
+      const cfg = await ensureFacebookConfig();
+      const networkContext = await loadNetworkContext();
+
+      const { GoogleGenAI } = await import('@google/genai');
+      const ai = new GoogleGenAI({ apiKey });
+      const aiBeta = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+
+      const toneText =
+        params.tone === 'professional'
+          ? 'мэргэжлийн, итгэл төрүүлэхүйц'
+          : params.tone === 'promo'
+          ? 'урамшуулал, уриалга шингэсэн анхаарал татахуйц'
+          : 'найрсаг, цэвэрхэн, орчин үеийн';
+
+      const textPrompt = `Чи Eplug (https://eplug.mn) цахилгаан машины цэнэглэх сүлжээний сошиал медиа маркетер байна.
+Брэндийн мэдээлэл: ${cfg.brandContext}
+Бодит сүлжээний мэдээлэл:
+${networkContext}
+
+Сэдэв: ${params.topic}
+${params.customPrompt ? `Нэмэлт заавар: ${params.customPrompt}` : ''}
+Өнгө аяс: ${toneText}
+
+Дараах JSON форматаар ЗӨВХӨН цэвэр JSON буцаа (markdown код блок битгий тавь):
+{
+  "caption": "Монгол хэл дээрх сонирхолтой, зөв найруулгатай Facebook пост текст (2-4 богино догол мөр, товч emoji, төгсгөлд нь #Eplug #ЦахилгаанМашин #EV #Улаанбаатар зэрэг 3-5 hashtag болон eplug.mn холбоос)",
+  "imagePrompt": "Detailed English prompt for a sleek, photorealistic, high-contrast promotional visual of a modern electric vehicle fast charging at an Eplug emerald-green and dark-slate station in Ulaanbaatar, no text overlay, 16:9 commercial photography"
+}`;
+
+      const textInteraction = await createWithFallback(ai, TEXT_MODELS, {
+        input: textPrompt,
+        store: false,
+      });
+
+      const rawText = (textInteraction.output_text ?? '').trim();
+      const cleanedJson = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+
+      let caption = rawText;
+      let imagePrompt = `Photorealistic commercial photograph of a modern electric SUV charging at a sleek emerald-green and dark-slate EV fast charging station at dusk in Ulaanbaatar, glowing LED indicators, clean minimalist composition, no text.`;
+
+      try {
+        const parsed = JSON.parse(cleanedJson) as { caption?: string; imagePrompt?: string };
+        if (parsed.caption) caption = parsed.caption.trim();
+        if (parsed.imagePrompt) imagePrompt = parsed.imagePrompt.trim();
+      } catch {
+        // Keep rawText as caption
+      }
+
+      let imageUrl: string | undefined;
+      let imageFilename: string | undefined;
+
+      if (params.generateImage !== false) {
+        const imgInteraction = await createWithFallback(aiBeta, IMAGE_MODELS, {
+          response_modalities: ['image'],
+          input: imagePrompt,
+          store: false,
+        });
+
+        const img = extractImageFromInteraction(imgInteraction);
+        if (img) {
+          const saved = saveBase64Image(img.data, img.mimeType);
+          imageUrl = saved.url;
+          imageFilename = saved.filename;
+        }
+      }
+
+      await FacebookPost.findByIdAndUpdate(post._id, {
+        $set: {
+          caption,
+          imagePrompt,
+          imageUrl,
+          imageFilename,
+          status: 'DRAFT',
+        },
+      });
+    } catch (err) {
+      await FacebookPost.findByIdAndUpdate(post._id, {
+        $set: {
+          status: 'FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }).catch(() => undefined);
+    }
+  })();
+
+  return post;
 }
 
 export async function generateFacebookPostWithGemini(params: {

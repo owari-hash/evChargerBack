@@ -13,6 +13,7 @@ import {
   publishToFacebookPage,
   regeneratePostImage,
   resolvePageAccessToken,
+  startFacebookPostGeneration,
   syncAndReplyRecentComments,
   syncFacebookInsights,
   triggerN8nWebhook,
@@ -219,7 +220,7 @@ facebookRouter.post(
   validate(generateSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof generateSchema>;
-    const post = await generateFacebookPostWithGemini({
+    const post = await startFacebookPostGeneration({
       topic: body.topic,
       customPrompt: body.customPrompt,
       tone: body.tone,
@@ -227,7 +228,16 @@ facebookRouter.post(
       createdBy: req.user?.email,
       source: 'ADMIN_GEMINI',
     });
-    res.status(201).json({ post: post.toJSON() });
+    res.status(202).json({ post: post.toJSON() });
+  }),
+);
+
+facebookRouter.get(
+  '/posts/:id',
+  asyncHandler(async (req, res) => {
+    const post = await FacebookPost.findById(req.params.id);
+    if (!post) throw notFound('Facebook post not found');
+    res.json({ post: post.toJSON() });
   }),
 );
 

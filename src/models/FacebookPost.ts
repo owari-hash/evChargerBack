@@ -10,7 +10,7 @@ const facebookPostSchema = new Schema(
     imageFilename: { type: String },
     status: {
       type: String,
-      enum: ['DRAFT', 'SCHEDULED', 'PUBLISHED', 'FAILED'],
+      enum: ['GENERATING', 'DRAFT', 'SCHEDULED', 'PUBLISHED', 'FAILED'],
       default: 'DRAFT',
       index: true,
     },
