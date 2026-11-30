@@ -235,6 +235,28 @@ export async function regeneratePostImage(postId: string): Promise<FacebookPostD
   return post;
 }
 
+/**
+ * If an operator pastes a User Access Token instead of a Page Access Token,
+ * exchange/resolve it via `/{pageId}?fields=access_token` so we store the
+ * actual Page Access Token. Falls back to the original token if already a Page token.
+ */
+export async function resolvePageAccessToken(pageId: string, token: string): Promise<string> {
+  const cleanId = pageId.trim();
+  const cleanToken = token.trim();
+  if (!cleanId || !cleanToken) return cleanToken;
+
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(cleanId)}?fields=access_token&access_token=${encodeURIComponent(cleanToken)}`,
+    );
+    if (!res.ok) return cleanToken;
+    const data = (await res.json().catch(() => ({}))) as { access_token?: string };
+    return data.access_token?.trim() || cleanToken;
+  } catch {
+    return cleanToken;
+  }
+}
+
 export async function publishToFacebookPage(postId: string): Promise<FacebookPostDoc> {
   const post = await FacebookPost.findById(postId);
   if (!post) throw notFound('Facebook post not found');

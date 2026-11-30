@@ -10,6 +10,7 @@ import {
   generateFacebookPostWithGemini,
   publishToFacebookPage,
   regeneratePostImage,
+  resolvePageAccessToken,
   triggerN8nWebhook,
 } from '../../services/facebookMarketing.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
@@ -92,13 +93,18 @@ facebookRouter.put(
   '/config',
   validate(updateConfigSchema),
   asyncHandler(async (req, res) => {
-    await ensureFacebookConfig();
+    const cfg = await ensureFacebookConfig();
     const body = req.body as z.infer<typeof updateConfigSchema>;
 
     const $set: Record<string, unknown> = {};
+    const effectivePageId = body.pageId !== undefined ? body.pageId : cfg.pageId;
     if (body.pageId !== undefined) $set.pageId = body.pageId;
     if (body.pageName !== undefined) $set.pageName = body.pageName;
-    if (body.pageAccessToken) $set.pageAccessToken = body.pageAccessToken;
+    if (body.pageAccessToken) {
+      $set.pageAccessToken = effectivePageId
+        ? await resolvePageAccessToken(effectivePageId, body.pageAccessToken)
+        : body.pageAccessToken;
+    }
     if (body.geminiApiKey) $set.geminiApiKey = body.geminiApiKey;
     if (body.n8nWebhookUrl !== undefined) $set.n8nWebhookUrl = body.n8nWebhookUrl;
     if (body.n8nSecret) $set.n8nSecret = body.n8nSecret;
