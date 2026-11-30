@@ -1,7 +1,10 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
 import { notFound, unauthorized } from '../../lib/errors';
+import { UPLOADS_ROOT } from '../../lib/uploads';
 import { FacebookConfig } from '../../models/FacebookConfig';
 import { FacebookInteraction } from '../../models/FacebookInteraction';
 import { FacebookPost } from '../../models/FacebookPost';
@@ -92,6 +95,22 @@ facebookRouter.post(
     res.json({ ok: true, post: post.toJSON() });
   }),
 );
+
+// Public media endpoint so generated images are reachable via /api/facebook/media/:filename
+// even when nginx only proxies /api/* to the backend.
+facebookRouter.get('/media/:filename', (req, res) => {
+  const safeName = path.basename(String(req.params.filename || ''));
+  if (!safeName) {
+    res.status(404).end();
+    return;
+  }
+  const filePath = path.join(UPLOADS_ROOT, 'facebook', safeName);
+  if (!existsSync(filePath)) {
+    res.status(404).end();
+    return;
+  }
+  res.sendFile(filePath);
+});
 
 // All console endpoints require Operator+
 facebookRouter.use(requireAuth, requireOperator);

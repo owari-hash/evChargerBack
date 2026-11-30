@@ -4,7 +4,7 @@ import path from 'node:path';
 import { env } from '../config/env';
 import { logger } from '../lib/logger';
 import { badRequest, notFound } from '../lib/errors';
-import { UPLOADS_ROOT, uploadUrl } from '../lib/uploads';
+import { UPLOADS_ROOT } from '../lib/uploads';
 import { ChargePoint } from '../models/ChargePoint';
 import { FacebookConfig, type FacebookConfigDoc } from '../models/FacebookConfig';
 import { FacebookPost, type FacebookPostDoc } from '../models/FacebookPost';
@@ -206,7 +206,7 @@ function saveBase64Image(base64Data: string, mimeType = 'image/png'): { filename
   writeFileSync(fullPath, Buffer.from(base64Data, 'base64'));
   return {
     filename,
-    url: uploadUrl('facebook', filename),
+    url: `${env.PUBLIC_BASE_URL}${env.API_BASE_PATH}/facebook/media/${filename}`,
   };
 }
 
