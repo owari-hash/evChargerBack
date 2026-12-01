@@ -62,6 +62,7 @@ export interface RawLocation {
   locationId: string;
   name?: string;
   customName?: string;
+  evseLabels?: Record<string, string> | Map<string, string>;
   address?: string;
   city?: string;
   coordinates?: { latitude?: string; longitude?: string };
@@ -164,6 +165,12 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
   const connectors: StationConnector[] = evses.map((evse, i) => {
     const plug = evse.connectors?.[0];
     const status = EVSE_STATUS[evse.status ?? 'UNKNOWN'] ?? 'Unavailable';
+    const customLabel =
+      evse.uid && loc.evseLabels
+        ? loc.evseLabels instanceof Map
+          ? loc.evseLabels.get(evse.uid)
+          : loc.evseLabels[evse.uid]
+        : undefined;
     return {
       // Position in the EVSE list; the start endpoint maps it back to the EVSE uid.
       connectorId: i + 1,
@@ -176,7 +183,7 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
         typeof plug?.max_electric_power === 'number'
           ? Math.round(plug.max_electric_power / 1000)
           : undefined,
-      label: evse.evse_id,
+      label: customLabel?.trim() || evse.evse_id,
       currentTransactionId: null,
       statusTimestamp: evse.last_updated,
     };

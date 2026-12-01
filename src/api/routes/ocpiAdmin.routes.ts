@@ -153,6 +153,7 @@ ocpiAdminRouter.get(
 const updateLocationSchema = z.object({
   customName: z.string().max(120).nullable().optional(),
   mappedCpId: z.string().max(120).nullable().optional(),
+  evseLabels: z.record(z.string(), z.string().max(80).nullable()).optional(),
 });
 
 ocpiAdminRouter.patch(
@@ -171,6 +172,15 @@ ocpiAdminRouter.patch(
       const trimmed = req.body.mappedCpId?.trim() || '';
       if (trimmed) $set.mappedCpId = trimmed;
       else $unset.mappedCpId = 1;
+    }
+    if (req.body.evseLabels !== undefined) {
+      const cleaned: Record<string, string> = {};
+      for (const [uid, val] of Object.entries(req.body.evseLabels as Record<string, string | null>)) {
+        const trimmed = val?.trim() || '';
+        if (trimmed) cleaned[uid] = trimmed;
+      }
+      if (Object.keys(cleaned).length > 0) $set.evseLabels = cleaned;
+      else $unset.evseLabels = 1;
     }
 
     const updateDoc: Record<string, unknown> = {};

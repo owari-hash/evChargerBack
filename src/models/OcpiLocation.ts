@@ -12,6 +12,8 @@ const ocpiLocationSchema = new Schema(
     customName: { type: String, trim: true },
     /** Legacy Eplug ChargePoint.cpId whose QR stickers should redirect to this OCPI location. */
     mappedCpId: { type: String, trim: true, index: true },
+    /** Operator-overridden labels per EVSE uid; preserved across OCPI syncs. */
+    evseLabels: { type: Map, of: String, default: undefined },
     address: { type: String },
     city: { type: String },
     country: { type: String },
