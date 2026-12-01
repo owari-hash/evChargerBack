@@ -152,16 +152,34 @@ ocpiAdminRouter.get(
 
 const updateLocationSchema = z.object({
   customName: z.string().max(120).nullable().optional(),
+  mappedCpId: z.string().max(120).nullable().optional(),
 });
 
 ocpiAdminRouter.patch(
   '/locations/:locationId',
   validate(updateLocationSchema),
   asyncHandler(async (req, res) => {
-    const trimmed = req.body.customName?.trim() || '';
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, unknown> = {};
+
+    if (req.body.customName !== undefined) {
+      const trimmed = req.body.customName?.trim() || '';
+      if (trimmed) $set.customName = trimmed;
+      else $unset.customName = 1;
+    }
+    if (req.body.mappedCpId !== undefined) {
+      const trimmed = req.body.mappedCpId?.trim() || '';
+      if (trimmed) $set.mappedCpId = trimmed;
+      else $unset.mappedCpId = 1;
+    }
+
+    const updateDoc: Record<string, unknown> = {};
+    if (Object.keys($set).length > 0) updateDoc.$set = $set;
+    if (Object.keys($unset).length > 0) updateDoc.$unset = $unset;
+
     const updated = await OcpiLocation.findOneAndUpdate(
       { connectionCode: CHARGER_MN_CODE, locationId: req.params.locationId },
-      trimmed ? { $set: { customName: trimmed } } : { $unset: { customName: 1 } },
+      Object.keys(updateDoc).length > 0 ? updateDoc : { $set: {} },
       { new: true },
     ).lean();
     if (!updated) throw notFound('OCPI location not found');

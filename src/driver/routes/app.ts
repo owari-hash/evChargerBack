@@ -6,6 +6,9 @@ import { Announcement } from '../../models/Announcement';
 import { AppRelease, APP_PLATFORMS } from '../../models/AppRelease';
 import { ChargePoint } from '../../models/ChargePoint';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { connectionManager } from '../../ocpp/manager';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
 import { getCurrentUser, requireUser } from '../auth/session';
 import { DriverUser } from '../store';
 import { getOrCreateContactInfo } from '../../models/ContactInfo';
@@ -159,6 +162,33 @@ appRoutes.get(
 
     const cp = await ChargePoint.findById(connector.chargePointId).lean();
     if (!cp) throw notFound('Энэ код олдсонгүй');
+
+    // If this legacy station was moved to charger.mn (OCPI), redirect the QR sticker
+    // to the active OCPI roaming station (`ocpi-<locationId>`).
+    let ocpiLoc = await OcpiLocation.findOne({
+      connectionCode: CHARGER_MN_CODE,
+      mappedCpId: cp.cpId,
+    }).lean();
+    if (!ocpiLoc && !connectionManager.isOnline(cp.cpId)) {
+      ocpiLoc = await OcpiLocation.findOne({
+        connectionCode: CHARGER_MN_CODE,
+        locationId: cp.cpId,
+      }).lean();
+    }
+
+    if (ocpiLoc) {
+      return {
+        code,
+        stationId: `ocpi-${ocpiLoc.locationId}`,
+        cpId: ocpiLoc.locationId,
+        stationName: ocpiLoc.customName?.trim() || ocpiLoc.name?.trim() || ocpiLoc.locationId,
+        address: ocpiLoc.address ?? cp.address ?? null,
+        connectorId: connector.connectorId,
+        connectorType: connector.connectorType ?? null,
+        powerKw: connector.powerKw ?? null,
+        label: connector.label ?? null,
+      };
+    }
 
     return {
       code,

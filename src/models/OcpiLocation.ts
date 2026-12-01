@@ -10,6 +10,8 @@ const ocpiLocationSchema = new Schema(
     name: { type: String },
     /** Operator-overridden display name in our system; preserved across OCPI syncs. */
     customName: { type: String, trim: true },
+    /** Legacy Eplug ChargePoint.cpId whose QR stickers should redirect to this OCPI location. */
+    mappedCpId: { type: String, trim: true, index: true },
     address: { type: String },
     city: { type: String },
     country: { type: String },
