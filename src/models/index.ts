@@ -27,6 +27,7 @@ export * from './AccessLog';
 export * from './ContactInfo';
 export * from './Feedback';
 export * from './PartnerMerchant';
+export * from './Park';
 export * from './PartnerRefreshToken';
 export * from './PartnerApiLog';
 export * from './StationInputTelemetry';

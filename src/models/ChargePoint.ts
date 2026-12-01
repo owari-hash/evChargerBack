@@ -73,6 +73,7 @@ const chargePointSchema = new Schema(
 
     // Site metadata
     clientId: { type: Schema.Types.ObjectId, ref: 'Client', default: null, index: true },
+    parkId: { type: Schema.Types.ObjectId, ref: 'Park', default: null, index: true },
     /**
      * Other clients this station is also visible to, beyond the owner above.
      * Lets a shared site show up on several clients' station lists and feed

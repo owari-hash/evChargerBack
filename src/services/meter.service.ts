@@ -1,4 +1,5 @@
 import type { Types } from 'mongoose';
+import { ChargePoint } from '../models/ChargePoint';
 import { MeterValue } from '../models/MeterValue';
 import { Transaction } from '../models/Transaction';
 import { Connector } from '../models/Connector';
@@ -11,6 +12,11 @@ import { ocppLogger } from '../lib/logger';
 import { connectionManager } from '../ocpp/manager';
 import { resolveWalletOwnerForIdTag, balanceOf, isInternalTag } from './wallet.service';
 import { evaluateTelemetryAlerts } from './powerMonitoring.service';
+import {
+  buildPartnerSessionPayload,
+  canSendThrottledSessionUpdate,
+  emitPartnerWebhook,
+} from './partnerWebhook.service';
 
 function toWh(value: number, unit?: string): number {
   return unit === 'kWh' ? value * 1000 : value;
@@ -307,7 +313,53 @@ export async function storeMeterValues(
         }
       }
 
+      // Partner stop_price / stop_kw limit enforcement
+      const hitPriceLimit =
+        typeof tx.stopPrice === 'number' && tx.stopPrice > 0 && (tx.cost ?? 0) >= tx.stopPrice;
+      const hitKwLimit =
+        typeof tx.stopKw === 'number' && tx.stopKw > 0 && (tx.energyWh ?? 0) / 1000 >= tx.stopKw;
+
+      if (hitPriceLimit || hitKwLimit) {
+        const now = Date.now();
+        const lastAttempt = lastRemoteStopAttempts.get(tx._id) ?? 0;
+        if (now - lastAttempt > 4000) {
+          lastRemoteStopAttempts.set(tx._id, now);
+          tx.stopReason = 'LimitReached';
+          tx.stoppedRemotely = true;
+          ocppLogger.info(
+            { txId: tx._id, cpId, stopPrice: tx.stopPrice, stopKw: tx.stopKw, cost: tx.cost, energyWh: tx.energyWh },
+            'Partner session limit reached; issuing RemoteStopTransaction',
+          );
+          connectionManager
+            .send<{ status: string }>(
+              cpId,
+              'RemoteStopTransaction',
+              { transactionId: tx._id },
+              'partner-limit-enforcer',
+            )
+            .catch((err) => {
+              ocppLogger.error(
+                { err: (err as Error).message, txId: tx._id, cpId },
+                'Failed to send RemoteStopTransaction for partner limit',
+              );
+            });
+        }
+      }
+
       await tx.save();
+
+      if (tx.partnerMerchantId && canSendThrottledSessionUpdate(tx._id)) {
+        void ChargePoint.findById(tx.chargePointId)
+          .select('cpId tariffPerKwh tariffZones')
+          .lean()
+          .then((cpDoc) =>
+            emitPartnerWebhook(
+              tx.partnerMerchantId,
+              'session.updated',
+              buildPartnerSessionPayload({ tx: tx.toObject() as any, cp: cpDoc }),
+            ),
+          );
+      }
     }
 
   bus.emitEvent('transaction.metervalue', cpId, {

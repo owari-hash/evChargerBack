@@ -76,6 +76,31 @@ const transactionSchema = new Schema(
     /** Боломжит кВт (maxAllowedCost / tariffPerKwh) */
     maxAllowedEnergyKwh: { type: Number },
 
+    /** Partner API fields (ChargeX / external eMSP integrations) */
+    partnerMerchantId: { type: Schema.Types.ObjectId, ref: 'PartnerMerchant', index: true },
+    clientRef: { type: String, trim: true },
+    stopPrice: { type: Number },
+    stopKw: { type: Number },
+    tariffId: { type: String },
+    priceAdjusted: {
+      by: { type: String },
+      real_kwh: { type: Number },
+      real_amount: { type: Number },
+    },
+    priceBreakdown: {
+      type: [
+        {
+          _id: false,
+          from: { type: String },
+          to: { type: String },
+          period: { type: String },
+          kw_price: { type: Number },
+          kwh: { type: Number },
+          amount: { type: Number },
+        },
+      ],
+    },
+
     /**
      * True when the CSMS closed the session itself (reboot orphan, operator
      * force-close) from the last known meter. The station's own StopTransaction
@@ -151,6 +176,7 @@ const transactionSchema = new Schema(
 
 transactionSchema.index({ chargePointId: 1, connectorId: 1, status: 1 });
 transactionSchema.index({ startTimestamp: -1 });
+transactionSchema.index({ partnerMerchantId: 1, clientRef: 1 }, { unique: true, sparse: true });
 
 export type TransactionAttrs = InferSchemaType<typeof transactionSchema>;
 export type TransactionDoc = HydratedDocument<TransactionAttrs>;

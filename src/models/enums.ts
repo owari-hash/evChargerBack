@@ -73,6 +73,7 @@ export const STOP_REASONS = [
   'SoftReset',
   'UnlockCommand',
   'DeAuthorized',
+  'LimitReached',
 ] as const;
 export type StopReason = (typeof STOP_REASONS)[number];
 

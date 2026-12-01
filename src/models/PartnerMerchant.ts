@@ -47,6 +47,14 @@ const partnerMerchantSchema = new Schema(
     /** Rate limit per minute (0 = default 120/min) */
     rateLimitPerMin: { type: Number, default: 120 },
 
+    /** Partner webhook settings (HMAC-SHA256 signed session & connector events) */
+    webhookUrl: { type: String, trim: true },
+    webhookSecret: { type: String, select: false },
+    webhookEvents: {
+      type: [String],
+      default: ['session.started', 'session.updated', 'session.stopped', 'session.failed', 'connector.status'],
+    },
+
     /** Contact person details */
     contactName: { type: String, trim: true },
     contactPhone: { type: String, trim: true },

@@ -19,6 +19,7 @@ import type * as core from '../schemas/core';
 import type { ChargePointConnection } from '../connection';
 import { ensureConnectorCode } from '../../services/connector.service';
 import { checkRepeatedStationFault } from '../../services/station-fault-alerts.service';
+import { emitConnectorStatusWebhooks } from '../../services/partnerWebhook.service';
 
 type Req<T extends z.ZodTypeAny> = z.output<T>;
 
@@ -230,6 +231,15 @@ export async function onStatusNotification(
     },
     { upsert: true, new: true },
   );
+
+  if (payload.connectorId > 0) {
+    void emitConnectorStatusWebhooks({
+      cpId: conn.cpId,
+      connectorId: payload.connectorId,
+      status: payload.status,
+      errorCode: payload.errorCode,
+    });
+  }
 
   // Keep the error on the running session so the driver can be told why it
   // stopped — the connector's own status is overwritten moments later.

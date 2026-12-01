@@ -23,6 +23,67 @@ import {
 } from './wallet.service';
 import { env } from '../config/env';
 import { issueEBarimtForTransaction } from './ebarimt.service';
+import { computeSessionPriceBreakdown, partnerTariffIdFor } from './partnerTariff.service';
+import {
+  buildPartnerSessionPayload,
+  clearSessionUpdateThrottle,
+  emitPartnerWebhook,
+} from './partnerWebhook.service';
+
+export interface PendingPartnerStart {
+  partnerMerchantId: Types.ObjectId;
+  clientRef?: string;
+  stopPrice?: number | null;
+  stopKw?: number | null;
+  tariffId?: string;
+  createdAt: number;
+}
+
+const pendingPartnerStarts = new Map<string, PendingPartnerStart>();
+const partnerStartWaiters = new Map<
+  string,
+  Array<(tx: { transactionId: number; startedAt: Date }) => void>
+>();
+
+export function registerPendingPartnerStart(
+  idTag: string,
+  info: Omit<PendingPartnerStart, 'createdAt'>,
+): void {
+  pendingPartnerStarts.set(idTag, { ...info, createdAt: Date.now() });
+}
+
+export function takePendingPartnerStart(idTag: string): PendingPartnerStart | undefined {
+  const entry = pendingPartnerStarts.get(idTag);
+  if (!entry) return undefined;
+  pendingPartnerStarts.delete(idTag);
+  if (Date.now() - entry.createdAt > 5 * 60_000) return undefined;
+  return entry;
+}
+
+export function waitForPartnerStartTransaction(
+  idTag: string,
+  timeoutMs = 8000,
+): Promise<{ transactionId: number; startedAt: Date } | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const list = partnerStartWaiters.get(idTag);
+      if (list) {
+        const idx = list.indexOf(onReady);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      resolve(null);
+    }, timeoutMs);
+
+    const onReady = (tx: { transactionId: number; startedAt: Date }) => {
+      clearTimeout(timer);
+      resolve(tx);
+    };
+
+    const list = partnerStartWaiters.get(idTag) ?? [];
+    list.push(onReady);
+    partnerStartWaiters.set(idTag, list);
+  });
+}
 
 export interface StartTransactionInput {
   /** The charge point's `_id`, which is what the records reference. */
@@ -93,6 +154,8 @@ export async function startTransaction(
 
   const ebarimtRequest =
     idTagInfo.status === 'Accepted' ? await takePendingEbarimt(input.idTag) : undefined;
+  const partnerStart =
+    idTagInfo.status === 'Accepted' ? takePendingPartnerStart(input.idTag) : undefined;
 
   let maxAllowedCost: number | undefined;
   let maxAllowedEnergyKwh: number | undefined;
@@ -134,6 +197,16 @@ export async function startTransaction(
     clientId: cp?.clientId ?? null,
     maxAllowedCost,
     maxAllowedEnergyKwh,
+    ...(partnerStart
+      ? {
+          partnerMerchantId: partnerStart.partnerMerchantId,
+          clientRef: partnerStart.clientRef,
+          stopPrice: partnerStart.stopPrice ?? undefined,
+          stopKw: partnerStart.stopKw ?? undefined,
+          tariffId: partnerStart.tariffId ?? (cp ? partnerTariffIdFor(cp) : undefined),
+          startedRemotely: true,
+        }
+      : {}),
     // Inherit vehicle information from recent DataTransfer/BMS handshake (within 15 min)
     ...(cp?.lastVehicleInfo &&
     cp.lastVehicleInfo.receivedAt &&
@@ -182,6 +255,27 @@ export async function startTransaction(
       .then((driver) => driver?.name?.trim() || undefined)
       .catch(() => undefined)
       .then((driverName) => bus.emitEvent('transaction.started', input.cpId, { ...started, driverName }));
+
+    const waiters = partnerStartWaiters.get(input.idTag);
+    if (waiters?.length) {
+      partnerStartWaiters.delete(input.idTag);
+      for (const resolveWaiter of waiters) {
+        resolveWaiter({ transactionId, startedAt: input.timestamp });
+      }
+    }
+
+    if (partnerStart?.partnerMerchantId) {
+      void Transaction.findById(transactionId)
+        .lean()
+        .then((createdTx) => {
+          if (!createdTx) return;
+          return emitPartnerWebhook(
+            partnerStart.partnerMerchantId,
+            'session.started',
+            buildPartnerSessionPayload({ tx: createdTx as any, cp }),
+          );
+        });
+    }
   }
 
   return { transactionId, idTagInfo };
@@ -269,11 +363,66 @@ export async function stopTransaction(
       new Date(input.timestamp) >= tx.startTimestamp;
     tx.stopTimestamp = validStop ? input.timestamp : new Date();
 
-    tx.stopReason = input.reason ?? null;
+    tx.stopReason =
+      tx.stopReason === 'LimitReached'
+        ? 'LimitReached'
+        : input.reason ?? null;
     tx.stopIdTag = input.idTag;
     applySessionCost(tx);
     await enforcePrepaidBalanceCap(tx);
+
+    // ChargeX / Partner limit enforcement: if stopped at stop_price, cap final bill
+    // to stop_price and record real overrun in priceAdjusted.
+    if (
+      tx.partnerMerchantId &&
+      typeof tx.stopPrice === 'number' &&
+      tx.stopPrice > 0 &&
+      (tx.stopReason === 'LimitReached' || (tx.cost ?? 0) >= tx.stopPrice)
+    ) {
+      tx.stopReason = 'LimitReached';
+      const realAmount = Math.round(tx.cost ?? 0);
+      const realKwh = Number(((tx.energyWh ?? 0) / 1000).toFixed(2));
+      if (realAmount > tx.stopPrice) {
+        tx.priceAdjusted = {
+          by: 'stop_price',
+          real_kwh: realKwh,
+          real_amount: realAmount,
+        };
+        capCostToBalance(tx, tx.stopPrice);
+      }
+    } else if (
+      tx.partnerMerchantId &&
+      typeof tx.stopKw === 'number' &&
+      tx.stopKw > 0 &&
+      (tx.energyWh ?? 0) / 1000 >= tx.stopKw
+    ) {
+      tx.stopReason = 'LimitReached';
+    }
+
+    tx.priceBreakdown = computeSessionPriceBreakdown({
+      startTimestamp: tx.startTimestamp,
+      stopTimestamp: tx.stopTimestamp,
+      energyWh: tx.energyWh ?? 0,
+      targetTotalAmount: Math.round(tx.cost ?? 0),
+      tariffZones: tx.tariffZones,
+      fallbackTariffPerKwh: tx.tariffPerKwh,
+    }) as any;
+
     await tx.save();
+
+    if (tx.partnerMerchantId) {
+      clearSessionUpdateThrottle(tx._id);
+      void ChargePoint.findById(tx.chargePointId)
+        .select('cpId tariffPerKwh tariffZones')
+        .lean()
+        .then((cpDoc) =>
+          emitPartnerWebhook(
+            tx.partnerMerchantId,
+            'session.stopped',
+            buildPartnerSessionPayload({ tx: tx.toObject() as any, cp: cpDoc }),
+          ),
+        );
+    }
 
     await Connector.updateOne(
       { chargePointId: tx.chargePointId, connectorId: tx.connectorId },
