@@ -15,6 +15,7 @@ import {
   ensureOcpiConnection,
   ocpiPublicVersionsUrl,
   performCredentialsHandshake,
+  pushOcpiToken,
   rotateCredentialsToken,
   startOcpiSession,
   stopOcpiSession,
@@ -122,13 +123,14 @@ ocpiAdminRouter.post(
 
 const syncRangeSchema = z.object({
   dateFrom: z.string().optional(),
+  dateTo: z.string().optional(),
 });
 
 ocpiAdminRouter.post(
   '/sync/sessions',
   validate(syncRangeSchema),
   asyncHandler(async (req, res) => {
-    res.json(await syncSessions(req.body?.dateFrom));
+    res.json(await syncSessions(req.body?.dateFrom, req.body?.dateTo));
   }),
 );
 
@@ -136,7 +138,7 @@ ocpiAdminRouter.post(
   '/sync/cdrs',
   validate(syncRangeSchema),
   asyncHandler(async (req, res) => {
-    res.json(await syncCdrs(req.body?.dateFrom));
+    res.json(await syncCdrs(req.body?.dateFrom, req.body?.dateTo));
   }),
 );
 
@@ -236,5 +238,23 @@ ocpiAdminRouter.post(
   asyncHandler(async (req, res) => {
     const cmd = await stopOcpiSession(req.body.sessionId);
     res.json({ command: cmd.toJSON() });
+  }),
+);
+
+const pushTokenSchema = z.object({
+  uid: z.string().min(1),
+  type: z.enum(['RFID', 'APP_USER', 'AD_HOC_USER', 'OTHER']).optional(),
+  contractId: z.string().optional(),
+  valid: z.boolean().optional(),
+  whitelist: z.enum(['ALWAYS', 'ALLOWED', 'ALLOWED_OFFLINE', 'NEVER']).optional(),
+  visualNumber: z.string().optional(),
+});
+
+ocpiAdminRouter.post(
+  '/tokens',
+  validate(pushTokenSchema),
+  asyncHandler(async (req, res) => {
+    const result = await pushOcpiToken(req.body);
+    res.json({ result });
   }),
 );

@@ -615,14 +615,16 @@ async function billOcpiCdr(c: Record<string, unknown>): Promise<void> {
   }
 }
 
-export async function syncSessions(dateFrom?: string): Promise<{ count: number }> {
+export async function syncSessions(dateFrom?: string, dateTo?: string): Promise<{ count: number }> {
   const conn = await ensureOcpiConnection();
   if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');
   const url = conn.endpoints.get('sessions');
   if (!url) throw badRequest('CPO sessions endpoint not configured');
 
-  const query: Record<string, string> = {};
-  if (dateFrom) query.date_from = dateFrom;
+  // OCPI 2.2.1 requires/expects date_from on GET /sessions; default to last 90 days when omitted.
+  const effectiveFrom = dateFrom?.trim() || new Date(Date.now() - 90 * 86_400_000).toISOString();
+  const query: Record<string, string> = { date_from: effectiveFrom };
+  if (dateTo?.trim()) query.date_to = dateTo.trim();
   const items = await fetchPaginated<Record<string, unknown>>(url, conn.tokenC, query);
   for (const s of items) {
     await upsertOcpiSession(conn.code, s, conn.cpoCountryCode, conn.cpoPartyId);
@@ -633,14 +635,16 @@ export async function syncSessions(dateFrom?: string): Promise<{ count: number }
   return { count: items.length };
 }
 
-export async function syncCdrs(dateFrom?: string): Promise<{ count: number }> {
+export async function syncCdrs(dateFrom?: string, dateTo?: string): Promise<{ count: number }> {
   const conn = await ensureOcpiConnection();
   if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');
   const url = conn.endpoints.get('cdrs');
   if (!url) throw badRequest('CPO cdrs endpoint not configured');
 
-  const query: Record<string, string> = {};
-  if (dateFrom) query.date_from = dateFrom;
+  // OCPI 2.2.1 requires/expects date_from on GET /cdrs; default to last 90 days when omitted.
+  const effectiveFrom = dateFrom?.trim() || new Date(Date.now() - 90 * 86_400_000).toISOString();
+  const query: Record<string, string> = { date_from: effectiveFrom };
+  if (dateTo?.trim()) query.date_to = dateTo.trim();
   const items = await fetchPaginated<Record<string, unknown>>(url, conn.tokenC, query);
   for (const c of items) {
     await upsertOcpiCdr(conn.code, c, conn.cpoCountryCode, conn.cpoPartyId);
@@ -649,6 +653,44 @@ export async function syncCdrs(dateFrom?: string): Promise<{ count: number }> {
   conn.lastCdrSyncAt = new Date();
   await conn.save();
   return { count: items.length };
+}
+
+export async function pushOcpiToken(input: {
+  uid: string;
+  type?: 'RFID' | 'APP_USER' | 'AD_HOC_USER' | 'OTHER';
+  contractId?: string;
+  valid?: boolean;
+  whitelist?: 'ALWAYS' | 'ALLOWED' | 'ALLOWED_OFFLINE' | 'NEVER';
+  visualNumber?: string;
+}) {
+  const conn = await ensureOcpiConnection();
+  if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');
+  const tokensBase =
+    conn.endpoints.get('tokens') ??
+    conn.endpoints.get('locations')?.replace(/\/locations\/?$/, '/tokens');
+  if (!tokensBase) throw badRequest('CPO tokens endpoint not configured');
+
+  const tokenType = input.type ?? 'RFID';
+  const url = `${tokensBase.replace(/\/+$/, '')}/${encodeURIComponent(env.OCPI_COUNTRY_CODE)}/${encodeURIComponent(env.OCPI_PARTY_ID)}/${encodeURIComponent(input.uid)}?type=${encodeURIComponent(tokenType)}`;
+
+  const payload = {
+    country_code: env.OCPI_COUNTRY_CODE,
+    party_id: env.OCPI_PARTY_ID,
+    uid: input.uid,
+    type: tokenType,
+    contract_id: input.contractId ?? `${env.OCPI_COUNTRY_CODE}-${env.OCPI_PARTY_ID}-${input.uid}`,
+    visual_number: input.visualNumber,
+    issuer: env.OCPI_BUSINESS_NAME,
+    valid: input.valid ?? true,
+    whitelist: input.whitelist ?? 'ALLOWED',
+    last_updated: ocpiTimestamp(),
+  };
+
+  const { body } = await ocpiFetch<Record<string, unknown>>(url, conn.tokenC, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  return body;
 }
 
 export async function startOcpiSession(input: {
