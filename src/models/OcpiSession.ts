@@ -33,6 +33,31 @@ const ocpiSessionSchema = new Schema(
       index: true,
     },
     lastUpdated: { type: Date, index: true },
+    /** Partner API fields when started via /api/partner/sessions/start */
+    partnerMerchantId: { type: Schema.Types.ObjectId, ref: 'PartnerMerchant', index: true },
+    clientRef: { type: String, trim: true },
+    stopPrice: { type: Number },
+    stopKw: { type: Number },
+    stoppedRemotely: { type: Boolean, default: false },
+    stopReason: { type: String },
+    priceAdjusted: {
+      by: { type: String },
+      real_kwh: { type: Number },
+      real_amount: { type: Number },
+    },
+    priceBreakdown: {
+      type: [
+        {
+          _id: false,
+          from: { type: String },
+          to: { type: String },
+          period: { type: String },
+          kw_price: { type: Number },
+          kwh: { type: Number },
+          amount: { type: Number },
+        },
+      ],
+    },
     raw: { type: Schema.Types.Mixed },
   },
   {
@@ -49,6 +74,7 @@ const ocpiSessionSchema = new Schema(
 );
 
 ocpiSessionSchema.index({ connectionCode: 1, sessionId: 1 }, { unique: true });
+ocpiSessionSchema.index({ partnerMerchantId: 1, clientRef: 1 }, { unique: true, sparse: true });
 
 export type OcpiSessionAttrs = InferSchemaType<typeof ocpiSessionSchema>;
 export type OcpiSessionDoc = HydratedDocument<OcpiSessionAttrs>;

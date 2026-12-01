@@ -3,6 +3,17 @@ import { env } from '../config/env';
 import { badRequest, notFound, serviceUnavailable, unauthorized } from '../lib/errors';
 import { logger } from '../lib/logger';
 import {
+  buildPartnerTariff,
+  computeSessionPriceBreakdown,
+  partnerTariffIdFor,
+} from './partnerTariff.service';
+import {
+  canSendThrottledSessionUpdate,
+  clearSessionUpdateThrottle,
+  emitConnectorStatusWebhooks,
+  emitPartnerWebhook,
+} from './partnerWebhook.service';
+import {
   OcpiCdr,
   OcpiCommand,
   OcpiConnection,
@@ -506,6 +517,168 @@ function extractSocFromPeriods(periods: unknown): number | undefined {
   return undefined;
 }
 
+async function processPartnerOcpiSessionLifecycle(
+  doc: any,
+  isNew: boolean,
+): Promise<void> {
+  if (!doc) return;
+
+  // Link partner metadata from the originating START_SESSION OcpiCommand if not yet attached
+  if (!doc.partnerMerchantId) {
+    const tokenUid = (doc.cdrToken as { uid?: string } | undefined)?.uid;
+    const cmd =
+      (doc.authorizationReference
+        ? await OcpiCommand.findOne({
+            connectionCode: doc.connectionCode,
+            commandType: 'START_SESSION',
+            authorizationReference: doc.authorizationReference,
+            partnerMerchantId: { $exists: true },
+          })
+            .sort({ createdAt: -1 })
+            .lean()
+        : null) ??
+      (tokenUid
+        ? await OcpiCommand.findOne({
+            connectionCode: doc.connectionCode,
+            commandType: 'START_SESSION',
+            tokenUid,
+            partnerMerchantId: { $exists: true },
+          })
+            .sort({ createdAt: -1 })
+            .lean()
+        : null);
+
+    if (cmd?.partnerMerchantId) {
+      doc.partnerMerchantId = cmd.partnerMerchantId;
+      doc.clientRef = cmd.clientRef;
+      doc.stopPrice = cmd.stopPrice;
+      doc.stopKw = cmd.stopKw;
+      await OcpiSession.updateOne(
+        { _id: doc._id },
+        {
+          $set: {
+            partnerMerchantId: cmd.partnerMerchantId,
+            clientRef: cmd.clientRef,
+            stopPrice: cmd.stopPrice,
+            stopKw: cmd.stopKw,
+          },
+        },
+      );
+    }
+  }
+
+  if (!doc.partnerMerchantId) return;
+
+  const loc = doc.locationId
+    ? await OcpiLocation.findOne({ connectionCode: doc.connectionCode, locationId: doc.locationId }).lean()
+    : null;
+  const cpId = loc?.mappedCpId || doc.locationId || '';
+  const txId = doc.driverTxId ?? ocpiDriverTxId(doc.sessionId);
+  const startDt: Date = doc.startDateTime ? new Date(doc.startDateTime) : new Date(doc.createdAt ?? Date.now());
+  const totalKwh = Number((doc.kwh ?? 0).toFixed(2));
+  const rawAmount = Math.round(doc.totalCost?.incl_vat ?? 0);
+
+  if (doc.status === 'ACTIVE') {
+    const hitPrice = typeof doc.stopPrice === 'number' && doc.stopPrice > 0 && rawAmount >= doc.stopPrice;
+    const hitKw = typeof doc.stopKw === 'number' && doc.stopKw > 0 && totalKwh >= doc.stopKw;
+    if ((hitPrice || hitKw) && !doc.stoppedRemotely) {
+      await OcpiSession.updateOne(
+        { _id: doc._id },
+        { $set: { stoppedRemotely: true, stopReason: 'LimitReached' } },
+      );
+      doc.stoppedRemotely = true;
+      doc.stopReason = 'LimitReached';
+      void stopOcpiSession(doc.sessionId).catch((err) =>
+        logger.warn({ err, sessionId: doc.sessionId }, 'Failed to stop OCPI session on partner limit'),
+      );
+    }
+
+    const payload = {
+      transactionId: txId,
+      client_ref: doc.clientRef ?? null,
+      cpId,
+      connectorId: Number(doc.connectorId ?? 1),
+      status: 'running',
+      started_at: startDt.toISOString(),
+      stopped_at: null,
+      total_kwh: totalKwh,
+      total_minutes: Math.max(0, Math.round((Date.now() - startDt.getTime()) / 60_000)),
+      total_amount: rawAmount,
+      price_now: totalKwh > 0 && rawAmount > 0 ? Math.round(rawAmount / totalKwh) : 0,
+      stop_price: doc.stopPrice ?? null,
+      stop_kw: doc.stopKw ?? null,
+      battery: { start: null, now: doc.socPercent ?? null },
+      stop_reason: null,
+    };
+
+    if (isNew) {
+      void emitPartnerWebhook(doc.partnerMerchantId, 'session.started', payload);
+    } else if (canSendThrottledSessionUpdate(txId)) {
+      void emitPartnerWebhook(doc.partnerMerchantId, 'session.updated', payload);
+    }
+    return;
+  }
+
+  if (doc.status === 'COMPLETED' || doc.status === 'INVALID') {
+    clearSessionUpdateThrottle(txId);
+    const stopDt: Date = doc.endDateTime ? new Date(doc.endDateTime) : new Date(doc.lastUpdated ?? Date.now());
+    let finalAmount = rawAmount;
+    let priceAdjusted = doc.priceAdjusted;
+    let stopReason = doc.stopReason || (doc.status === 'INVALID' ? 'EVDisconnected' : 'Remote');
+
+    if (
+      typeof doc.stopPrice === 'number' &&
+      doc.stopPrice > 0 &&
+      (doc.stopReason === 'LimitReached' || rawAmount >= doc.stopPrice)
+    ) {
+      stopReason = 'LimitReached';
+      if (rawAmount > doc.stopPrice) {
+        priceAdjusted = { by: 'stop_price', real_kwh: totalKwh, real_amount: rawAmount };
+        finalAmount = doc.stopPrice;
+      }
+    } else if (typeof doc.stopKw === 'number' && doc.stopKw > 0 && totalKwh >= doc.stopKw) {
+      stopReason = 'LimitReached';
+    }
+
+    const breakdown = computeSessionPriceBreakdown({
+      startTimestamp: startDt,
+      stopTimestamp: stopDt,
+      energyWh: totalKwh * 1000,
+      targetTotalAmount: finalAmount,
+      fallbackTariffPerKwh: totalKwh > 0 ? Math.round(finalAmount / totalKwh) : 0,
+    });
+
+    await OcpiSession.updateOne(
+      { _id: doc._id },
+      {
+        $set: {
+          stopReason,
+          ...(priceAdjusted ? { priceAdjusted } : {}),
+          priceBreakdown: breakdown,
+        },
+      },
+    );
+
+    void emitPartnerWebhook(doc.partnerMerchantId, 'session.stopped', {
+      transactionId: txId,
+      client_ref: doc.clientRef ?? null,
+      cpId,
+      connectorId: Number(doc.connectorId ?? 1),
+      status: 'stopped',
+      started_at: startDt.toISOString(),
+      stopped_at: stopDt.toISOString(),
+      total_kwh: totalKwh,
+      total_minutes: Math.max(0, Math.round((stopDt.getTime() - startDt.getTime()) / 60_000)),
+      total_amount: finalAmount,
+      stop_reason: stopReason,
+      tariff: { id: partnerTariffIdFor({ cpId }), name: 'OCPI тариф' },
+      price_breakdown: breakdown,
+      price_adjusted: priceAdjusted?.by ? priceAdjusted : null,
+      battery: { start: null, now: doc.socPercent ?? null },
+    });
+  }
+}
+
 export async function upsertOcpiSession(
   connectionCode: string,
   s: Record<string, unknown>,
@@ -515,8 +688,9 @@ export async function upsertOcpiSession(
   const sessionId = String(s.id ?? '');
   if (!sessionId) throw badRequest('Session missing id');
   const socPercent = extractSocFromPeriods(s.charging_periods);
+  const existed = await OcpiSession.exists({ connectionCode, sessionId });
 
-  await OcpiSession.findOneAndUpdate(
+  const doc = await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },
     {
       $set: {
@@ -542,6 +716,8 @@ export async function upsertOcpiSession(
     },
     { upsert: true, new: true },
   );
+
+  await processPartnerOcpiSessionLifecycle(doc, !existed);
 }
 
 export async function upsertOcpiCdr(
@@ -716,6 +892,12 @@ export async function startOcpiSession(input: {
   tokenUid: string;
   contractId?: string;
   authorizationReference?: string;
+  partnerMeta?: {
+    partnerMerchantId: unknown;
+    clientRef?: string;
+    stopPrice?: number | null;
+    stopKw?: number | null;
+  };
 }) {
   const conn = await ensureOcpiConnection();
   if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');
@@ -735,6 +917,14 @@ export async function startOcpiSession(input: {
     connectorId: input.connectorId,
     authorizationReference: authRef,
     tokenUid: input.tokenUid,
+    ...(input.partnerMeta
+      ? {
+          partnerMerchantId: input.partnerMeta.partnerMerchantId,
+          clientRef: input.partnerMeta.clientRef,
+          stopPrice: input.partnerMeta.stopPrice ?? undefined,
+          stopKw: input.partnerMeta.stopKw ?? undefined,
+        }
+      : {}),
     responseUrl,
     status: 'PENDING',
   });
@@ -846,6 +1036,23 @@ export async function handleLocationPatch(
   if (patch.last_updated) loc.lastUpdated = new Date(patch.last_updated);
   loc.markModified('evses');
   await loc.save();
+
+  if (loc.mappedCpId && patch.status) {
+    const statusMap: Record<string, string> = {
+      AVAILABLE: 'Available',
+      PREPARING: 'Preparing',
+      CHARGING: 'Charging',
+      RESERVED: 'Reserved',
+      OUTOFORDER: 'Faulted',
+      INOPERATIVE: 'Unavailable',
+      UNKNOWN: 'Unavailable',
+    };
+    void emitConnectorStatusWebhooks({
+      cpId: loc.mappedCpId,
+      connectorId: idx + 1,
+      status: statusMap[patch.status] ?? 'Unavailable',
+    });
+  }
 }
 
 export async function handleSessionPatch(
@@ -869,6 +1076,8 @@ export async function handleSessionPatch(
   );
   if (!updated) {
     await upsertOcpiSession(connectionCode, { id: sessionId, ...patch });
+  } else {
+    await processPartnerOcpiSessionLifecycle(updated, false);
   }
 }
 
@@ -884,5 +1093,18 @@ export async function handleCommandResult(
   if (body.message?.[0]?.text) cmd.message = body.message[0].text;
   cmd.asyncReceivedAt = new Date();
   await cmd.save();
+
+  if (cmd.commandType === 'START_SESSION' && cmd.partnerMerchantId && result !== 'ACCEPTED') {
+    const loc = cmd.locationId
+      ? await OcpiLocation.findOne({ connectionCode: cmd.connectionCode, locationId: cmd.locationId }).lean()
+      : null;
+    void emitPartnerWebhook(cmd.partnerMerchantId, 'session.failed', {
+      client_ref: cmd.clientRef ?? null,
+      cpId: loc?.mappedCpId || cmd.locationId || '',
+      connectorId: Number(cmd.connectorId ?? 1),
+      status: 'failed',
+      reason: result,
+    });
+  }
   return cmd;
 }

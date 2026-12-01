@@ -17,13 +17,29 @@ import {
 } from '../middleware/partnerAuth';
 import { asyncHandler, validate } from '../middleware';
 import { randomBytes } from 'node:crypto';
+import { env } from '../../config/env';
 import { ChargePoint } from '../../models/ChargePoint';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { OcpiSession } from '../../models/OcpiSession';
+import { OcpiTariff } from '../../models/OcpiTariff';
 import { Park } from '../../models/Park';
 import { Transaction } from '../../models/Transaction';
 import { connectionManager } from '../../ocpp/manager';
 import { IdTag } from '../../models/IdTag';
-import { buildPartnerTariff, estimatePartnerPrice, partnerTariffIdFor } from '../../services/partnerTariff.service';
+import { toPartnerStation, type RawLocation } from '../../driver/partner';
+import {
+  CHARGER_MN_CODE,
+  ocpiDriverTxId,
+  startOcpiSession,
+  stopOcpiSession,
+} from '../../services/ocpi.service';
+import {
+  buildPartnerTariff,
+  computeSessionPriceBreakdown,
+  estimatePartnerPrice,
+  partnerTariffIdFor,
+} from '../../services/partnerTariff.service';
 import { buildPartnerSessionPayload, emitPartnerWebhook } from '../../services/partnerWebhook.service';
 import {
   registerPendingPartnerStart,
@@ -34,6 +50,123 @@ function inferCurrentType(connectorType?: string | null): 'AC' | 'DC' {
   const t = (connectorType ?? '').toUpperCase();
   if (t.includes('CCS') || t.includes('CHADEMO') || t.includes('GBT_DC') || t === 'GBT') return 'DC';
   return 'AC';
+}
+
+async function loadMappedOcpiLookup(cpIds: string[]) {
+  if (!env.OCPI_ENABLED || cpIds.length === 0) {
+    return { ocpiByCpId: new Map<string, any>(), ocpiTariffs: new Map<string, any>() };
+  }
+  const [locs, tariffs] = await Promise.all([
+    OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: cpIds } }).lean(),
+    OcpiTariff.find({ connectionCode: CHARGER_MN_CODE }).lean(),
+  ]);
+  const ocpiByCpId = new Map(locs.filter((l) => l.mappedCpId).map((l) => [l.mappedCpId!, l]));
+
+  // Build simple tariff map keyed by tariffId with incl_vat rates
+  const tariffMap = new Map<string, { tariffPerKwh?: number; tariffZones?: any[] }>();
+  for (const t of tariffs) {
+    const els = (t as any).elements ?? [];
+    const zones: any[] = [];
+    let flat: number | undefined;
+    for (const el of els) {
+      const pc = (el.price_components ?? []).find((p: any) => p.type === 'ENERGY');
+      if (!pc || typeof pc.price !== 'number') continue;
+      const inclVat = Math.round(pc.price * (1 + (typeof pc.vat === 'number' ? pc.vat : 10) / 100));
+      const sm = el.restrictions?.start_time;
+      const em = el.restrictions?.end_time;
+      if (sm && em) {
+        const [sh, smin] = sm.split(':').map(Number);
+        const [eh, emin] = em.split(':').map(Number);
+        zones.push({ startMinute: sh * 60 + smin, endMinute: eh * 60 + emin, tariffPerKwh: inclVat });
+      } else {
+        flat = inclVat;
+      }
+    }
+    tariffMap.set((t as any).tariffId, { tariffPerKwh: flat ?? zones[0]?.tariffPerKwh, tariffZones: zones });
+  }
+  return { ocpiByCpId, ocpiTariffs: tariffMap };
+}
+
+function buildEffectiveStationView(params: {
+  st: any;
+  nativeConnectors: any[];
+  park?: any;
+  ocpiLoc?: any;
+  ocpiTariffs: Map<string, { tariffPerKwh?: number; tariffZones?: any[] }>;
+  now: Date;
+}) {
+  const { st, nativeConnectors, park, ocpiLoc, ocpiTariffs, now } = params;
+  const nativeOnline = connectionManager.isOnline(st.cpId);
+
+  if (!nativeOnline && ocpiLoc) {
+    const partnerSt = toPartnerStation(ocpiLoc as RawLocation, new Map());
+    const evses = ((ocpiLoc.evses ?? []) as any[]).filter((e) => e.status !== 'REMOVED');
+    const firstTariffId = evses.flatMap((e) => e.connectors ?? []).flatMap((c: any) => c.tariff_ids ?? [])[0];
+    const ocpiTariffData = firstTariffId ? ocpiTariffs.get(firstTariffId) : undefined;
+    const tariffSource = {
+      _id: st._id,
+      cpId: st.cpId,
+      tariffPerKwh: ocpiTariffData?.tariffPerKwh ?? st.tariffPerKwh,
+      tariffZones: ocpiTariffData?.tariffZones?.length ? ocpiTariffData.tariffZones : st.tariffZones,
+    };
+    const tariff = buildPartnerTariff(tariffSource, now);
+    const isOnline = partnerSt.availability !== 'offline';
+
+    return {
+      id: String(st._id),
+      cpId: st.cpId,
+      name: ocpiLoc.customName?.trim() || ocpiLoc.name || st.name || st.cpId,
+      address: ocpiLoc.address || st.address || '',
+      latitude: partnerSt.latitude ?? st.latitude,
+      longitude: partnerSt.longitude ?? st.longitude,
+      vendor: st.chargePointVendor,
+      model: st.chargePointModel,
+      parkId: park ? park.code || String(park._id) : `PRK-${st.cpId}`,
+      parkName: park ? park.name : ocpiLoc.customName?.trim() || ocpiLoc.name || st.name || st.cpId,
+      tariffPerKwh: tariff?.price_now ?? tariffSource.tariffPerKwh,
+      tariff,
+      tariffSource,
+      isOnline,
+      connectors: partnerSt.connectors.map((c) => ({
+        connectorId: c.connectorId,
+        type: c.type ?? 'GBT',
+        currentType: inferCurrentType(c.type),
+        powerKw: c.powerKw,
+        status: isOnline ? c.status : 'Unavailable',
+        errorCode: c.errorCode ?? 'NoError',
+        tariff_id: tariff?.id ?? null,
+        price_now: tariff?.price_now ?? null,
+      })),
+    };
+  }
+
+  const tariff = buildPartnerTariff(st, now);
+  return {
+    id: String(st._id),
+    cpId: st.cpId,
+    name: st.name || st.cpId,
+    address: st.address || '',
+    latitude: st.latitude,
+    longitude: st.longitude,
+    vendor: st.chargePointVendor,
+    model: st.chargePointModel,
+    parkId: park ? park.code || String(park._id) : `PRK-${st.cpId}`,
+    parkName: park ? park.name : st.name || st.cpId,
+    tariffPerKwh: tariff?.price_now ?? st.tariffPerKwh,
+    tariff,
+    tariffSource: st,
+    isOnline: nativeOnline,
+    connectors: nativeConnectors.map((c) => ({
+      connectorId: c.connectorId,
+      type: c.connectorType,
+      currentType: inferCurrentType(c.connectorType),
+      powerKw: c.powerKw,
+      status: nativeOnline ? c.status : 'Unavailable',
+      errorCode: c.errorCode,
+      tariff_id: tariff?.id ?? null,
+      price_now: tariff?.price_now ?? null,
+    })),
+  };
 }
 
 export const partnerRouter = Router();
@@ -219,10 +352,12 @@ partnerRouter.get(
       .lean();
 
     const stationDbIds = stations.map((s) => s._id);
+    const cpIds = stations.map((s) => s.cpId);
     const parkIds = [...new Set(stations.map((s) => s.parkId).filter(Boolean))];
-    const [connectors, parks] = await Promise.all([
+    const [connectors, parks, ocpiLookup] = await Promise.all([
       Connector.find({ chargePointId: { $in: stationDbIds } }).lean(),
       parkIds.length > 0 ? Park.find({ _id: { $in: parkIds } }).lean() : [],
+      loadMappedOcpiLookup(cpIds),
     ]);
     const parkMap = new Map(parks.map((p) => [String(p._id), p]));
 
@@ -236,36 +371,16 @@ partnerRouter.get(
 
     const now = new Date();
     const results = stations.map((st) => {
-      const stConnectors = connectorsByStId.get(String(st._id)) || [];
-      const isOnline = connectionManager.isOnline(st.cpId);
-      const tariff = buildPartnerTariff(st, now);
-      const park = st.parkId ? parkMap.get(String(st.parkId)) : undefined;
-
-      return {
-        id: String(st._id),
-        cpId: st.cpId,
-        name: st.name || st.cpId,
-        address: st.address || '',
-        latitude: st.latitude,
-        longitude: st.longitude,
-        vendor: st.chargePointVendor,
-        model: st.chargePointModel,
-        parkId: park ? park.code || String(park._id) : `PRK-${st.cpId}`,
-        parkName: park ? park.name : st.name || st.cpId,
-        tariffPerKwh: tariff?.price_now ?? st.tariffPerKwh,
-        tariff,
-        isOnline,
-        connectors: stConnectors.map((c) => ({
-          connectorId: c.connectorId,
-          type: c.connectorType,
-          currentType: inferCurrentType(c.connectorType),
-          powerKw: c.powerKw,
-          status: isOnline ? c.status : 'Unavailable',
-          errorCode: c.errorCode,
-          tariff_id: tariff?.id ?? null,
-          price_now: tariff?.price_now ?? null,
-        })),
-      };
+      const view = buildEffectiveStationView({
+        st,
+        nativeConnectors: connectorsByStId.get(String(st._id)) || [],
+        park: st.parkId ? parkMap.get(String(st.parkId)) : undefined,
+        ocpiLoc: ocpiLookup.ocpiByCpId.get(st.cpId),
+        ocpiTariffs: ocpiLookup.ocpiTariffs,
+        now,
+      });
+      const { tariffSource: _ts, ...publicView } = view;
+      return publicView;
     });
 
     res.json({ stations: results, total: results.length });
@@ -289,38 +404,21 @@ partnerRouter.get(
     const st = await ChargePoint.findOne({ cpId }).lean();
     if (!st) throw notFound('Станц олдсонгүй');
 
-    const [connectors, park] = await Promise.all([
+    const [connectors, park, ocpiLookup] = await Promise.all([
       Connector.find({ chargePointId: st._id }).lean(),
       st.parkId ? Park.findById(st.parkId).lean() : null,
+      loadMappedOcpiLookup([cpId]),
     ]);
-    const isOnline = connectionManager.isOnline(cpId);
-    const tariff = buildPartnerTariff(st, new Date());
-
-    res.json({
-      id: String(st._id),
-      cpId: st.cpId,
-      name: st.name || st.cpId,
-      address: st.address || '',
-      latitude: st.latitude,
-      longitude: st.longitude,
-      vendor: st.chargePointVendor,
-      model: st.chargePointModel,
-      parkId: park ? park.code || String(park._id) : `PRK-${st.cpId}`,
-      parkName: park ? park.name : st.name || st.cpId,
-      tariffPerKwh: tariff?.price_now ?? st.tariffPerKwh,
-      tariff,
-      isOnline,
-      connectors: connectors.map((c) => ({
-        connectorId: c.connectorId,
-        type: c.connectorType,
-        currentType: inferCurrentType(c.connectorType),
-        powerKw: c.powerKw,
-        status: isOnline ? c.status : 'Unavailable',
-        errorCode: c.errorCode,
-        tariff_id: tariff?.id ?? null,
-        price_now: tariff?.price_now ?? null,
-      })),
+    const view = buildEffectiveStationView({
+      st,
+      nativeConnectors: connectors,
+      park,
+      ocpiLoc: ocpiLookup.ocpiByCpId.get(cpId),
+      ocpiTariffs: ocpiLookup.ocpiTariffs,
+      now: new Date(),
     });
+    const { tariffSource: _ts, ...publicView } = view;
+    res.json(publicView);
   }),
 );
 
@@ -342,10 +440,12 @@ async function buildPartnerParks(m: { allowedStations?: string[] }) {
     .lean();
 
   const stationIds = stations.map((s) => s._id);
+  const cpIds = stations.map((s) => s.cpId);
   const parkIds = [...new Set(stations.map((s) => s.parkId).filter(Boolean))];
-  const [connectors, parks] = await Promise.all([
+  const [connectors, parks, ocpiLookup] = await Promise.all([
     Connector.find({ chargePointId: { $in: stationIds } }).lean(),
     parkIds.length > 0 ? Park.find({ _id: { $in: parkIds } }).lean() : [],
+    loadMappedOcpiLookup(cpIds),
   ]);
 
   const parkById = new Map(parks.map((p) => [String(p._id), p]));
@@ -377,42 +477,47 @@ async function buildPartnerParks(m: { allowedStations?: string[] }) {
   const now = new Date();
   for (const st of stations) {
     const park = st.parkId ? parkById.get(String(st.parkId)) : undefined;
-    const key = park ? park.code || String(park._id) : `PRK-${st.cpId}`;
-    const tariff = buildPartnerTariff(st, now);
-    const stConns = connsBySt.get(String(st._id)) ?? [];
-    const isOnline = connectionManager.isOnline(st.cpId);
+    const view = buildEffectiveStationView({
+      st,
+      nativeConnectors: connsBySt.get(String(st._id)) ?? [],
+      park,
+      ocpiLoc: ocpiLookup.ocpiByCpId.get(st.cpId),
+      ocpiTariffs: ocpiLookup.ocpiTariffs,
+      now,
+    });
+    const key = view.parkId;
 
     if (!grouped.has(key)) {
       grouped.set(key, {
         id: key,
-        name: park?.name || st.name || st.cpId,
-        address: park?.address || st.address || '',
-        latitude: park?.latitude ?? st.latitude ?? null,
-        longitude: park?.longitude ?? st.longitude ?? null,
+        name: park?.name || view.name,
+        address: park?.address || view.address,
+        latitude: park?.latitude ?? view.latitude ?? null,
+        longitude: park?.longitude ?? view.longitude ?? null,
         image: park?.image ?? null,
         contactPhone: park?.contactPhone ?? null,
         openHours: park?.openHours || '24/7',
         isActive: park ? park.isActive !== false : true,
-        tariff,
+        tariff: view.tariff,
         stations: [],
       });
     }
 
     const entry = grouped.get(key)!;
-    if (!entry.tariff && tariff) entry.tariff = tariff;
+    if (!entry.tariff && view.tariff) entry.tariff = view.tariff;
 
     entry.stations.push({
-      cpId: st.cpId,
-      name: st.name || st.cpId,
-      isOnline,
-      connectors: stConns.map((c) => ({
+      cpId: view.cpId,
+      name: view.name,
+      isOnline: view.isOnline,
+      connectors: view.connectors.map((c) => ({
         connectorId: c.connectorId,
-        type: c.connectorType,
-        currentType: inferCurrentType(c.connectorType),
+        type: c.type,
+        currentType: c.currentType,
         powerKw: c.powerKw,
-        status: isOnline ? c.status : 'Unavailable',
-        tariffId: tariff?.id ?? null,
-        priceNow: tariff?.price_now ?? null,
+        status: c.status,
+        tariffId: c.tariff_id,
+        priceNow: c.price_now,
       })),
     });
   }
@@ -475,11 +580,22 @@ partnerRouter.post(
     const st = await ChargePoint.findOne({ cpId: body.cpId }).lean();
     if (!st) throw notFound('Станц олдсонгүй');
 
-    const conn = await Connector.findOne({ chargePointId: st._id, connectorId: body.connectorId }).lean();
-    const powerKw = body.power_kw ?? conn?.powerKw ?? null;
+    const [conn, ocpiLookup] = await Promise.all([
+      Connector.findOne({ chargePointId: st._id, connectorId: body.connectorId }).lean(),
+      loadMappedOcpiLookup([body.cpId]),
+    ]);
+    const view = buildEffectiveStationView({
+      st,
+      nativeConnectors: conn ? [conn] : [],
+      ocpiLoc: ocpiLookup.ocpiByCpId.get(body.cpId),
+      ocpiTariffs: ocpiLookup.ocpiTariffs,
+      now: new Date(),
+    });
+    const matchedConn = view.connectors.find((c) => c.connectorId === body.connectorId) ?? view.connectors[0];
+    const powerKw = body.power_kw ?? matchedConn?.powerKw ?? null;
 
     const estimate = estimatePartnerPrice({
-      cp: st,
+      cp: view.tariffSource,
       powerKw,
       amount: body.amount,
       kwh: body.kwh,
@@ -538,19 +654,32 @@ partnerRouter.post(
       return;
     }
 
-    const tariff = buildPartnerTariff(st, new Date());
+    const [ocpiLookup] = await Promise.all([loadMappedOcpiLookup([cpId])]);
+    const ocpiLoc = ocpiLookup.ocpiByCpId.get(cpId);
+    const effectiveView = buildEffectiveStationView({
+      st,
+      nativeConnectors: [],
+      ocpiLoc,
+      ocpiTariffs: ocpiLookup.ocpiTariffs,
+      now: new Date(),
+    });
+    const tariff = effectiveView.tariff;
     if (!tariff) {
       res.status(400).json({ error: 'Станцад тариф тохируулаагүй байна', code: 'PRICE_NOT_SET' });
       return;
     }
 
     if (client_ref) {
-      const existing = await Transaction.findOne({ partnerMerchantId: m._id, clientRef: client_ref }).lean();
+      const [existingNative, existingOcpi] = await Promise.all([
+        Transaction.findOne({ partnerMerchantId: m._id, clientRef: client_ref }).lean(),
+        OcpiSession.findOne({ partnerMerchantId: m._id, clientRef: client_ref }).lean(),
+      ]);
+      const existing = existingNative ?? existingOcpi;
       if (existing) {
-        const existingCp = await ChargePoint.findById(existing.chargePointId).select('cpId').lean();
+        const existingTxId = existingNative ? existingNative._id : (existingOcpi!.driverTxId ?? ocpiDriverTxId(existingOcpi!.sessionId));
+        const existingConnId = Number(existing.connectorId ?? 1);
         if (
-          existingCp?.cpId !== cpId ||
-          existing.connectorId !== connectorId ||
+          existingConnId !== connectorId ||
           (stop_price ?? null) !== (existing.stopPrice ?? null) ||
           (stop_kw ?? null) !== (existing.stopKw ?? null)
         ) {
@@ -559,26 +688,73 @@ partnerRouter.post(
         }
         res.json({
           status: 'Accepted',
-          transactionId: existing._id,
+          transactionId: existingTxId,
           cpId,
-          connectorId: existing.connectorId,
-          idTag: existing.idTag,
+          connectorId: existingConnId,
+          idTag: existingNative ? existingNative.idTag : ((existingOcpi!.cdrToken as any)?.uid ?? ''),
           stop_price: existing.stopPrice ?? null,
           stop_kw: existing.stopKw ?? null,
-          tariff_id: existing.tariffId ?? tariff.id,
-          startedAt: existing.startTimestamp.toISOString(),
+          tariff_id: (existingNative as any)?.tariffId ?? tariff.id,
+          startedAt: (existingNative ? existingNative.startTimestamp : existingOcpi!.startDateTime ?? new Date()).toISOString(),
         });
         return;
       }
+    }
+
+    const tagToUse = idTag || (client_ref ? `PM-${m.code.toUpperCase()}-${client_ref.slice(-12)}` : `PM-${m.code.toUpperCase()}`);
+
+    // If station is offline on native OCPP but mapped to charger.mn (OCPI), start via OCPI!
+    if (!connectionManager.isOnline(cpId) && ocpiLoc) {
+      const evses = ((ocpiLoc.evses ?? []) as any[]).filter((e) => e.status !== 'REMOVED');
+      const evse = evses[connectorId - 1];
+      if (!evse || (evse.status !== 'AVAILABLE' && evse.status !== 'PREPARING')) {
+        res.status(400).json({ error: 'Станцын хошуу бэлэн бус байна', code: 'START_REJECTED' });
+        return;
+      }
+
+      const cmd = await startOcpiSession({
+        locationId: ocpiLoc.locationId,
+        evseUid: evse.uid,
+        connectorId: evse.connectors?.[0]?.id,
+        tokenUid: tagToUse,
+        partnerMeta: {
+          partnerMerchantId: m._id,
+          clientRef: client_ref,
+          stopPrice: stop_price ?? null,
+          stopKw: stop_kw ?? null,
+        },
+      });
+
+      if (cmd.immediateResult !== 'ACCEPTED') {
+        void emitPartnerWebhook(m._id, 'session.failed', {
+          client_ref: client_ref ?? null,
+          cpId,
+          connectorId,
+          status: 'failed',
+          reason: cmd.immediateResult ?? 'Rejected',
+        });
+        res.status(400).json({ error: 'Станц цэнэглэлтийг эхлүүлэхээс татгалзлаа', code: 'START_REJECTED' });
+        return;
+      }
+
+      res.json({
+        status: 'Accepted',
+        transactionId: ocpiDriverTxId(cmd.commandId),
+        cpId,
+        connectorId,
+        idTag: tagToUse,
+        stop_price: stop_price ?? null,
+        stop_kw: stop_kw ?? null,
+        tariff_id: tariff.id,
+        startedAt: new Date().toISOString(),
+      });
+      return;
     }
 
     if (!connectionManager.isOnline(cpId)) {
       res.status(400).json({ error: `Станц "${cpId}" одоогоор холболтгүй (offline) байна`, code: 'STATION_OFFLINE' });
       return;
     }
-
-    // Use partner specific tag or unique merchant tag
-    const tagToUse = idTag || (client_ref ? `PM-${m.code.toUpperCase()}-${client_ref.slice(-12)}` : `PM-${m.code.toUpperCase()}`);
 
     // Ensure tag exists in IdTag registry
     const existingTag = await IdTag.findById(tagToUse);
@@ -653,7 +829,7 @@ partnerRouter.post(
 );
 
 const stopSessionSchema = z.object({
-  transactionId: z.number().int().positive('Гүйлгээний дугаар (transactionId) шаардлагатай'),
+  transactionId: z.number().int().refine((n) => n !== 0, 'Гүйлгээний дугаар (transactionId) шаардлагатай'),
 });
 
 partnerRouter.post(
@@ -664,6 +840,19 @@ partnerRouter.post(
   asyncHandler(async (req, res) => {
     const m = req.partnerMerchant!;
     const { transactionId } = req.body as z.infer<typeof stopSessionSchema>;
+
+    if (transactionId < 0) {
+      const ocpiTx = await OcpiSession.findOne({ connectionCode: CHARGER_MN_CODE, driverTxId: transactionId }).lean();
+      if (!ocpiTx) throw notFound('Цэнэглэлтийн сесс олдсонгүй');
+      const cmd = await stopOcpiSession(ocpiTx.sessionId);
+      res.json({
+        ok: cmd.immediateResult === 'ACCEPTED',
+        transactionId,
+        cpId: ocpiTx.locationId ?? '',
+        ocpiResponse: cmd.toJSON(),
+      });
+      return;
+    }
 
     const tx = await Transaction.findById(transactionId).lean();
     if (!tx) throw notFound('Цэнэглэлтийн сесс олдсонгүй');
@@ -751,6 +940,54 @@ partnerRouter.get(
   asyncHandler(async (req, res) => {
     const txId = Number(req.params.id);
     if (!Number.isInteger(txId)) throw badRequest('Буруу дугаар');
+
+    if (txId < 0) {
+      const ocpiTx = await OcpiSession.findOne({ connectionCode: CHARGER_MN_CODE, driverTxId: txId }).lean();
+      if (!ocpiTx) throw notFound('Сесс олдсонгүй');
+      const loc = ocpiTx.locationId
+        ? await OcpiLocation.findOne({ connectionCode: CHARGER_MN_CODE, locationId: ocpiTx.locationId }).lean()
+        : null;
+      const cpId = loc?.mappedCpId || ocpiTx.locationId || '';
+      const startDt = ocpiTx.startDateTime ? new Date(ocpiTx.startDateTime) : new Date(ocpiTx.createdAt ?? Date.now());
+      const endDt = ocpiTx.endDateTime ? new Date(ocpiTx.endDateTime) : new Date();
+      const totalKwh = Number((ocpiTx.kwh ?? 0).toFixed(2));
+      const totalAmount = Math.round(ocpiTx.totalCost?.incl_vat ?? 0);
+      const isActive = ocpiTx.status === 'ACTIVE' || ocpiTx.status === 'PENDING';
+      const breakdown =
+        (ocpiTx as any).priceBreakdown?.length
+          ? (ocpiTx as any).priceBreakdown
+          : !isActive
+            ? computeSessionPriceBreakdown({
+                startTimestamp: startDt,
+                stopTimestamp: endDt,
+                energyWh: totalKwh * 1000,
+                targetTotalAmount: totalAmount,
+                fallbackTariffPerKwh: totalKwh > 0 ? Math.round(totalAmount / totalKwh) : 0,
+              })
+            : undefined;
+
+      res.json({
+        transactionId: txId,
+        client_ref: (ocpiTx as any).clientRef ?? null,
+        cpId,
+        connectorId: Number(ocpiTx.connectorId ?? 1),
+        status: isActive ? 'running' : 'stopped',
+        started_at: startDt.toISOString(),
+        stopped_at: !isActive ? endDt.toISOString() : null,
+        total_kwh: totalKwh,
+        total_minutes: Math.max(0, Math.round((endDt.getTime() - startDt.getTime()) / 60_000)),
+        total_amount: totalAmount,
+        stop_reason: (ocpiTx as any).stopReason ?? null,
+        tariff: { id: partnerTariffIdFor({ cpId }), name: 'OCPI тариф' },
+        ...(breakdown ? { price_breakdown: breakdown } : {}),
+        price_adjusted: (ocpiTx as any).priceAdjusted?.by ? (ocpiTx as any).priceAdjusted : null,
+        battery: { start: null, now: ocpiTx.socPercent ?? null },
+        stationName: loc?.customName?.trim() || loc?.name || cpId,
+        energyKwh: totalKwh,
+        durationMin: Math.max(0, Math.round((endDt.getTime() - startDt.getTime()) / 60_000)),
+      });
+      return;
+    }
 
     const tx = await Transaction.findById(txId).lean();
     if (!tx) throw notFound('Сесс олдсонгүй');
