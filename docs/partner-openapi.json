@@ -74,18 +74,52 @@
           "expiresIn": { "type": "integer", "example": 7200 }
         }
       },
+      "TariffPeriod": {
+        "type": "object",
+        "properties": {
+          "start": { "type": "string", "example": "17:00" },
+          "end": { "type": "string", "example": "22:00" },
+          "kw_price": { "type": "number", "example": 1000 }
+        }
+      },
+      "Tariff": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "example": "TRF-CP001" },
+          "name": { "type": "string", "example": "Цагийн тариф" },
+          "currency": { "type": "string", "example": "MNT" },
+          "periods": { "type": "array", "items": { "$ref": "#/components/schemas/TariffPeriod" } },
+          "price_now": { "type": "number", "example": 1000 },
+          "price_min": { "type": "number", "example": 700 },
+          "price_max": { "type": "number", "example": 1000 }
+        }
+      },
+      "PriceBreakdownItem": {
+        "type": "object",
+        "properties": {
+          "from": { "type": "string", "format": "date-time" },
+          "to": { "type": "string", "format": "date-time" },
+          "period": { "type": "string", "example": "17:00–22:00" },
+          "kw_price": { "type": "number", "example": 1000 },
+          "kwh": { "type": "number", "example": 31.0 },
+          "amount": { "type": "number", "example": 31000 }
+        }
+      },
       "Connector": {
         "type": "object",
         "properties": {
           "connectorId": { "type": "integer", "example": 1 },
           "type": { "type": "string", "example": "CCS2" },
+          "currentType": { "type": "string", "enum": ["AC", "DC"], "example": "DC" },
           "powerKw": { "type": "number", "example": 60 },
           "status": {
             "type": "string",
             "enum": ["Available", "Preparing", "Charging", "Finishing", "Unavailable", "Faulted"],
             "example": "Available"
           },
-          "errorCode": { "type": "string", "example": "NoError" }
+          "errorCode": { "type": "string", "example": "NoError" },
+          "tariff_id": { "type": "string", "nullable": true, "example": "TRF-CP001" },
+          "price_now": { "type": "number", "nullable": true, "example": 1000 }
         }
       },
       "Station": {
@@ -99,11 +133,67 @@
           "longitude": { "type": "number", "example": 106.8854 },
           "vendor": { "type": "string", "example": "Grasen" },
           "model": { "type": "string", "example": "DC-60KW" },
-          "tariffPerKwh": { "type": "number", "example": 850 },
+          "parkId": { "type": "string", "example": "PRK-0012" },
+          "parkName": { "type": "string", "example": "МЕТА ЦЕНТР" },
+          "tariffPerKwh": { "type": "number", "example": 1000 },
+          "tariff": { "$ref": "#/components/schemas/Tariff" },
           "isOnline": { "type": "boolean", "example": true },
           "connectors": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Connector" }
+          }
+        }
+      },
+      "Park": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "example": "PRK-0012" },
+          "name": { "type": "string", "example": "МЕТА ЦЕНТР" },
+          "address": { "type": "string" },
+          "latitude": { "type": "number", "nullable": true, "example": 47.9102 },
+          "longitude": { "type": "number", "nullable": true, "example": 106.8854 },
+          "image": { "type": "string", "nullable": true },
+          "contactPhone": { "type": "string", "nullable": true },
+          "openHours": { "type": "string", "example": "24/7" },
+          "isActive": { "type": "boolean", "example": true },
+          "tariff": { "$ref": "#/components/schemas/Tariff" },
+          "stations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "cpId": { "type": "string" },
+                "name": { "type": "string" },
+                "isOnline": { "type": "boolean" },
+                "connectors": { "type": "array", "items": { "$ref": "#/components/schemas/Connector" } }
+              }
+            }
+          }
+        }
+      },
+      "PriceEstimateRequest": {
+        "type": "object",
+        "required": ["cpId"],
+        "properties": {
+          "cpId": { "type": "string", "example": "CP001" },
+          "connectorId": { "type": "integer", "default": 1, "example": 1 },
+          "amount": { "type": "number", "example": 50000 },
+          "kwh": { "type": "number", "example": 50 },
+          "power_kw": { "type": "number", "example": 60 },
+          "start_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WebhookConfigRequest": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string", "format": "uri", "example": "https://api.partner.mn/webhooks/eplug" },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["session.started", "session.updated", "session.stopped", "session.failed", "connector.status"]
+            }
           }
         }
       },
@@ -113,7 +203,10 @@
         "properties": {
           "cpId": { "type": "string", "example": "META" },
           "connectorId": { "type": "integer", "default": 1, "example": 1 },
-          "idTag": { "type": "string", "example": "PARTNER-USER-1" }
+          "idTag": { "type": "string", "example": "PARTNER-USER-1" },
+          "stop_price": { "type": "number", "nullable": true, "example": 31000 },
+          "stop_kw": { "type": "number", "nullable": true, "example": null },
+          "client_ref": { "type": "string", "example": "INV-20261201-0042" }
         }
       },
       "StopSessionRequest": {
@@ -126,7 +219,8 @@
       "ErrorResponse": {
         "type": "object",
         "properties": {
-          "error": { "type": "string", "example": "Unauthorized or invalid parameters" }
+          "error": { "type": "string", "example": "Unauthorized or invalid parameters" },
+          "code": { "type": "string", "example": "INVALID_LIMIT" }
         }
       }
     }
@@ -307,7 +401,7 @@
     },
     "/sessions/{id}": {
       "get": {
-        "summary": "Get session telemetry and energy",
+        "summary": "Get session telemetry, price breakdown, and energy",
         "security": [{ "BearerAuth": [] }],
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
@@ -315,6 +409,90 @@
         "responses": {
           "200": { "description": "Session detail" },
           "404": { "description": "Session not found" }
+        }
+      }
+    },
+    "/parks": {
+      "get": {
+        "summary": "List parking locations with grouped stations, connectors, and tariffs",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "List of parks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "parks": { "type": "array", "items": { "$ref": "#/components/schemas/Park" } },
+                    "total": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/parks/{id}": {
+      "get": {
+        "summary": "Get single park details",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Park details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Park" }
+              }
+            }
+          },
+          "404": { "description": "Park not found" }
+        }
+      }
+    },
+    "/price": {
+      "post": {
+        "summary": "Estimate charging cost, kWh, duration, and per-period breakdown",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PriceEstimateRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Price estimate with breakdown" },
+          "400": { "description": "PRICE_NOT_SET or invalid parameters" }
+        }
+      }
+    },
+    "/webhook": {
+      "get": {
+        "summary": "Get current merchant webhook configuration",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Current webhook URL and subscribed events" }
+        }
+      },
+      "put": {
+        "summary": "Register or update merchant webhook URL and retrieve HMAC secret",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookConfigRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Webhook saved with HMAC secret" }
         }
       }
     }
