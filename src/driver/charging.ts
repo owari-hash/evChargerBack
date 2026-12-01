@@ -19,8 +19,10 @@ import {
 } from '../services/pricing.service';
 import { Connector } from '../models/Connector';
 import { IdTag } from '../models/IdTag';
+import { OcpiLocation } from '../models/OcpiLocation';
 import { Transaction } from '../models/Transaction';
 import { connectionManager } from '../ocpp/manager';
+import { CHARGER_MN_CODE } from '../services/ocpi.service';
 import { issueEBarimtForTransaction } from '../services/ebarimt.service';
 import { estimateMinutesToFull } from './charge-estimate';
 import {
@@ -345,13 +347,25 @@ export async function listStations(
   const origin =
     query.lat !== undefined && query.lng !== undefined ? { lat: query.lat, lng: query.lng } : undefined;
 
-  const ownStations = chargePoints.map((cp) =>
-    toStation(
-      cp,
-      connectors.filter((c) => String(c.chargePointId) === String(cp._id)),
-      resolveFeePercent(cp, cp.clientId ? clientFee.get(String(cp.clientId)) : null),
-    ),
-  );
+  const mappedLocs = env.OCPI_ENABLED
+    ? await OcpiLocation.find({
+        connectionCode: CHARGER_MN_CODE,
+        mappedCpId: { $exists: true, $ne: '' },
+      })
+        .select('mappedCpId')
+        .lean()
+    : [];
+  const mappedCpIds = new Set(mappedLocs.map((l) => l.mappedCpId).filter(Boolean) as string[]);
+
+  const ownStations = chargePoints
+    .filter((cp) => !mappedCpIds.has(cp.cpId))
+    .map((cp) =>
+      toStation(
+        cp,
+        connectors.filter((c) => String(c.chargePointId) === String(cp._id)),
+        resolveFeePercent(cp, cp.clientId ? clientFee.get(String(cp.clientId)) : null),
+      ),
+    );
   // charger.mn's roaming stations sit on the same map, in the same shape.
   const stations = [...ownStations, ...(await listPartnerStations())]
     .map((station) => {
@@ -384,6 +398,15 @@ export async function getStation(idOrCpId: string): Promise<Station | null> {
   if (isPartnerStationId(idOrCpId)) return getPartnerStation(idOrCpId);
   const cp = await findChargePoint(idOrCpId);
   if (!cp) return null;
+  if (env.OCPI_ENABLED) {
+    const mappedLoc = await OcpiLocation.findOne({
+      connectionCode: CHARGER_MN_CODE,
+      mappedCpId: cp.cpId,
+    })
+      .select('locationId')
+      .lean();
+    if (mappedLoc) return getPartnerStation(`ocpi-${mappedLoc.locationId}`);
+  }
   const raw = cp.toObject() as unknown as RawChargePoint;
   const connectors = await Connector.find({ chargePointId: cp._id }).lean<RawConnector[]>();
   const [station] = await withChargeEstimates([toStation(raw, connectors, await feePercentForStation(cp))]);

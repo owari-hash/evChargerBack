@@ -9,7 +9,9 @@ import { ChargePoint } from '../../models/ChargePoint';
 import { EbarimtMerchant } from '../../models/EbarimtMerchant';
 import { Client } from '../../models/Client';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
 import { Transaction } from '../../models/Transaction';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
 import { ConfigurationKey } from '../../models/ConfigurationKey';
 import { OcppMessageLog, CommandLog } from '../../models/Log';
 import { REGISTRATION_STATUSES } from '../../models/enums';
@@ -70,13 +72,24 @@ chargePointsRouter.get(
     ]);
 
     const ids = items.map((c) => c._id);
+    const cpIds = items.map((c) => c.cpId);
     const allClientIds = items.flatMap((c) => [c.clientId, ...(c.linkedClientIds ?? [])]).filter(Boolean);
-    const [connectors, clients] = await Promise.all([
+    const [connectors, clients, mappedOcpiLocs] = await Promise.all([
       Connector.find({ chargePointId: { $in: ids } }).lean(),
       allClientIds.length > 0
         ? Client.find({ _id: { $in: allClientIds } }).select('_id name businessRegister').lean()
         : [],
+      cpIds.length > 0
+        ? OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: cpIds } })
+            .select('locationId mappedCpId evses')
+            .lean()
+        : [],
     ]);
+    const ocpiByCpId = new Map(
+      mappedOcpiLocs
+        .filter((l) => l.mappedCpId)
+        .map((l) => [l.mappedCpId!, l]),
+    );
 
     const clientMap = new Map<string, { id: string; name: string; businessRegister?: string }>();
     for (const cl of clients) {
@@ -87,22 +100,30 @@ chargePointsRouter.get(
       });
     }
 
-    const data = items.map((cp) => ({
-      ...cp,
-      id: String(cp._id),
-      clientId: cp.clientId ? String(cp.clientId) : null,
-      client: cp.clientId ? clientMap.get(String(cp.clientId)) ?? null : null,
-      linkedClientIds: (cp.linkedClientIds ?? []).map((id) => String(id)),
-      linkedClients: (cp.linkedClientIds ?? [])
-        .map((id) => clientMap.get(String(id)))
-        .filter((c): c is { id: string; name: string; businessRegister?: string } => Boolean(c)),
-      // The registry is keyed by the OCPP identifier the station connects with.
-      isOnline: connectionManager.isOnline(cp.cpId),
-      connectors: connectors
-        .filter((c) => String(c.chargePointId) === String(cp._id))
-        .sort((a, b) => a.connectorId - b.connectorId)
-        .map((c) => ({ ...c, id: String(c._id), qrUrl: c.code ? connectorQrUrl(c.code) : null })),
-    }));
+    const data = items.map((cp) => {
+      const ocpiLoc = ocpiByCpId.get(cp.cpId);
+      const ocpiOnline = Boolean(
+        ocpiLoc?.evses?.some((e: { status?: string }) => e?.status && e.status !== 'UNKNOWN'),
+      );
+      return {
+        ...cp,
+        id: String(cp._id),
+        clientId: cp.clientId ? String(cp.clientId) : null,
+        client: cp.clientId ? clientMap.get(String(cp.clientId)) ?? null : null,
+        linkedClientIds: (cp.linkedClientIds ?? []).map((id) => String(id)),
+        linkedClients: (cp.linkedClientIds ?? [])
+          .map((id) => clientMap.get(String(id)))
+          .filter((c): c is { id: string; name: string; businessRegister?: string } => Boolean(c)),
+        // The registry is keyed by the OCPP identifier the station connects with,
+        // or the linked OCPI roaming location if moved to charger.mn.
+        isOnline: connectionManager.isOnline(cp.cpId) || ocpiOnline,
+        ocpiLocationId: ocpiLoc?.locationId,
+        connectors: connectors
+          .filter((c) => String(c.chargePointId) === String(cp._id))
+          .sort((a, b) => a.connectorId - b.connectorId)
+          .map((c) => ({ ...c, id: String(c._id), qrUrl: c.code ? connectorQrUrl(c.code) : null })),
+      };
+    });
 
     res.json({ data, total, page: q.page, limit: q.limit });
   }),

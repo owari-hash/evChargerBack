@@ -3,9 +3,13 @@ import { Types } from 'mongoose';
 import { z } from 'zod';
 import { requireChargePoint, requireChargePointRef } from '../../lib/chargePointRef';
 import { forbidden, notFound } from '../../lib/errors';
+import { env } from '../../config/env';
 import { ChargePoint } from '../../models/ChargePoint';
 import { MeterValue } from '../../models/MeterValue';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { OcpiSession } from '../../models/OcpiSession';
 import { Transaction } from '../../models/Transaction';
+import { CHARGER_MN_CODE, ocpiDriverTxId } from '../../services/ocpi.service';
 import { TRANSACTION_STATUSES } from '../../models/enums';
 import { connectionManager } from '../../ocpp/manager';
 import { closeFromLastMeter } from '../../services/transaction.service';
@@ -41,6 +45,60 @@ function toDriverSummary(user: {
     phone: user.phone,
     vehicleBrand: user.vehicleBrand,
     vehicleModel: user.vehicleModel,
+  };
+}
+
+function mapOcpiSessionRow(
+  s: {
+    sessionId: string;
+    driverTxId?: number;
+    locationId?: string;
+    evseUid?: string;
+    cdrToken?: { uid?: string };
+    status?: string;
+    startDateTime?: Date;
+    endDateTime?: Date;
+    createdAt?: Date;
+    kwh?: number;
+    socPercent?: number;
+    totalCost?: { excl_vat?: number; incl_vat?: number };
+  },
+  locById: Map<string, { name?: string; customName?: string; mappedCpId?: string; evses?: Array<{ uid?: string }> }>,
+  driversByIdTag: Map<string, { name?: string; phone?: string; vehicleBrand?: string; vehicleModel?: string }>,
+) {
+  const idTag = s.cdrToken?.uid ?? '';
+  const driver = idTag ? driversByIdTag.get(idTag) : undefined;
+  const loc = s.locationId ? locById.get(s.locationId) : undefined;
+  const evseIdx = loc?.evses?.findIndex((e) => e?.uid === s.evseUid) ?? -1;
+  const txId = s.driverTxId ?? ocpiDriverTxId(s.sessionId);
+  const kwh = Number(s.kwh ?? 0);
+  const cost = s.totalCost?.incl_vat != null ? Math.round(s.totalCost.incl_vat) : 0;
+  const isActive = s.status === 'ACTIVE' || s.status === 'PENDING' || s.status === 'RESERVATION';
+  const stationLabel = loc?.customName?.trim() || loc?.name || s.locationId || 'charger.mn';
+
+  return {
+    _id: txId,
+    id: txId,
+    transactionId: txId,
+    cpId: loc?.mappedCpId || s.locationId || '',
+    chargePointName: `${stationLabel} (charger.mn)`,
+    chargePoint: s.locationId
+      ? { id: `ocpi-${s.locationId}`, cpId: loc?.mappedCpId || s.locationId, name: `${stationLabel} (charger.mn)` }
+      : null,
+    connectorId: evseIdx >= 0 ? evseIdx + 1 : 1,
+    idTag,
+    driver: driver ? toDriverSummary(driver) : null,
+    status: isActive ? 'Active' : 'Completed',
+    startTimestamp: (s.startDateTime ?? s.createdAt ?? new Date()).toISOString(),
+    stopTimestamp: !isActive && s.endDateTime ? s.endDateTime.toISOString() : undefined,
+    energyKwh: Number(kwh.toFixed(3)),
+    cost,
+    totalCost: cost,
+    lastSocPercent: s.socPercent,
+    tariffPerKwh: kwh > 0 && cost > 0 ? Math.round(cost / kwh) : undefined,
+    stopReason: s.status === 'INVALID' ? 'EVDisconnected' : undefined,
+    isOcpi: true,
+    ocpiSessionId: s.sessionId,
   };
 }
 
@@ -97,34 +155,100 @@ transactionsRouter.get(
     }
 
     const { skip, limit } = paginate(q);
-    const [data, total] = await Promise.all([
-      Transaction.find(filter).sort({ startTimestamp: -1 }).skip(skip).limit(limit).lean(),
+
+    // Include OCPI (charger.mn) sessions for operators/admins (or client-owned mapped stations)
+    let includeOcpi = env.OCPI_ENABLED && q.connectorId === undefined;
+    const ocpiFilter: Record<string, unknown> = { connectionCode: CHARGER_MN_CODE };
+    if (includeOcpi && (req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId) {
+      const clientOid = new Types.ObjectId(req.user.clientId);
+      const clientStations = await ChargePoint.find({
+        $or: [{ clientId: clientOid }, { linkedClientIds: clientOid }],
+      })
+        .select('cpId')
+        .lean();
+      const clientCpIds = clientStations.map((s) => s.cpId);
+      const mappedLocs =
+        clientCpIds.length > 0
+          ? await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: clientCpIds } })
+              .select('locationId')
+              .lean()
+          : [];
+      if (mappedLocs.length === 0) includeOcpi = false;
+      else ocpiFilter.locationId = { $in: mappedLocs.map((l) => l.locationId) };
+    }
+    if (includeOcpi && q.chargePointId) {
+      const cp = await ChargePoint.findById(filter.chargePointId).select('cpId').lean();
+      const mapped = cp
+        ? await OcpiLocation.findOne({ connectionCode: CHARGER_MN_CODE, mappedCpId: cp.cpId })
+            .select('locationId')
+            .lean()
+        : null;
+      if (!mapped) includeOcpi = false;
+      else ocpiFilter.locationId = mapped.locationId;
+    }
+    if (includeOcpi && q.idTag) ocpiFilter['cdrToken.uid'] = q.idTag;
+    if (includeOcpi && q.status) {
+      if (q.status === 'Active') ocpiFilter.status = { $in: ['ACTIVE', 'PENDING', 'RESERVATION'] };
+      else if (q.status === 'Completed') ocpiFilter.status = { $in: ['COMPLETED', 'INVALID'] };
+      else includeOcpi = false;
+    }
+    if (includeOcpi && filter.startTimestamp) {
+      ocpiFilter.startDateTime = filter.startTimestamp;
+    }
+
+    const fetchLimit = skip + limit;
+    const [data, nativeTotal, ocpiRows, ocpiTotal] = await Promise.all([
+      Transaction.find(filter).sort({ startTimestamp: -1 }).limit(fetchLimit).lean(),
       Transaction.countDocuments(filter),
+      includeOcpi
+        ? OcpiSession.find(ocpiFilter).sort({ startDateTime: -1, createdAt: -1 }).limit(fetchLimit).lean()
+        : Promise.resolve([]),
+      includeOcpi ? OcpiSession.countDocuments(ocpiFilter) : Promise.resolve(0),
     ]);
 
     const cpIds = [...new Set(data.map((t) => t.chargePointId).filter(Boolean))];
-    const [driversByIdTag, chargePoints] = await Promise.all([
-      store.findUsersByIdTags(data.map((t) => t.idTag)),
+    const ocpiLocIds = [...new Set(ocpiRows.map((s) => s.locationId).filter(Boolean))] as string[];
+    const allIdTags = [
+      ...data.map((t) => t.idTag),
+      ...ocpiRows.map((s) => (s.cdrToken as { uid?: string } | undefined)?.uid ?? '').filter(Boolean),
+    ];
+
+    const [driversByIdTag, chargePoints, ocpiLocs] = await Promise.all([
+      store.findUsersByIdTags(allIdTags),
       cpIds.length > 0 ? ChargePoint.find({ _id: { $in: cpIds } }).select('_id cpId name').lean() : [],
+      ocpiLocIds.length > 0
+        ? OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, locationId: { $in: ocpiLocIds } })
+            .select('locationId name customName mappedCpId evses')
+            .lean()
+        : [],
     ]);
     const cpMap = new Map(chargePoints.map((cp) => [String(cp._id), cp]));
+    const locById = new Map(ocpiLocs.map((l) => [l.locationId, l as any]));
+
+    const nativeMapped = data.map((t) => {
+      const driver = driversByIdTag.get(t.idTag);
+      const cp = cpMap.get(String(t.chargePointId));
+      return {
+        ...t,
+        transactionId: t._id,
+        id: t._id,
+        driver: driver ? toDriverSummary(driver) : null,
+        cpId: cp?.cpId,
+        chargePointName: cp?.name || cp?.cpId,
+        chargePoint: cp ? { id: String(cp._id), cpId: cp.cpId, name: cp.name } : null,
+        stationFault: operatorStationFault(t),
+      };
+    });
+
+    const ocpiMapped = ocpiRows.map((s) => mapOcpiSessionRow(s as any, locById, driversByIdTag));
+
+    const merged = [...nativeMapped, ...ocpiMapped]
+      .sort((a, b) => new Date(b.startTimestamp).getTime() - new Date(a.startTimestamp).getTime())
+      .slice(skip, skip + limit);
 
     res.json({
-      data: data.map((t) => {
-        const driver = driversByIdTag.get(t.idTag);
-        const cp = cpMap.get(String(t.chargePointId));
-        return {
-          ...t,
-          transactionId: t._id,
-          id: t._id,
-          driver: driver ? toDriverSummary(driver) : null,
-          cpId: cp?.cpId,
-          chargePointName: cp?.name || cp?.cpId,
-          chargePoint: cp ? { id: String(cp._id), cpId: cp.cpId, name: cp.name } : null,
-          stationFault: operatorStationFault(t),
-        };
-      }),
-      total,
+      data: merged,
+      total: nativeTotal + ocpiTotal,
       page: q.page,
       limit: q.limit,
     });
@@ -150,30 +274,52 @@ transactionsRouter.get(
         filter.$and = [clientMatch];
       }
     }
-    const data = await Transaction.find(filter).sort({ startTimestamp: -1 }).lean();
+    const [data, ocpiRows] = await Promise.all([
+      Transaction.find(filter).sort({ startTimestamp: -1 }).lean(),
+      env.OCPI_ENABLED && !(req.user?.role === 'CLIENT' || req.user?.clientId)
+        ? OcpiSession.find({
+            connectionCode: CHARGER_MN_CODE,
+            status: { $in: ['ACTIVE', 'PENDING', 'RESERVATION'] },
+          })
+            .sort({ startDateTime: -1, createdAt: -1 })
+            .lean()
+        : Promise.resolve([]),
+    ]);
     const cpIds = [...new Set(data.map((t) => t.chargePointId).filter(Boolean))];
-    const [driversByIdTag, chargePoints] = await Promise.all([
-      store.findUsersByIdTags(data.map((t) => t.idTag)),
+    const ocpiLocIds = [...new Set(ocpiRows.map((s) => s.locationId).filter(Boolean))] as string[];
+    const allIdTags = [
+      ...data.map((t) => t.idTag),
+      ...ocpiRows.map((s) => (s.cdrToken as { uid?: string } | undefined)?.uid ?? '').filter(Boolean),
+    ];
+    const [driversByIdTag, chargePoints, ocpiLocs] = await Promise.all([
+      store.findUsersByIdTags(allIdTags),
       cpIds.length > 0 ? ChargePoint.find({ _id: { $in: cpIds } }).select('_id cpId name').lean() : [],
+      ocpiLocIds.length > 0
+        ? OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, locationId: { $in: ocpiLocIds } })
+            .select('locationId name customName mappedCpId evses')
+            .lean()
+        : [],
     ]);
     const cpMap = new Map(chargePoints.map((cp) => [String(cp._id), cp]));
+    const locById = new Map(ocpiLocs.map((l) => [l.locationId, l as any]));
 
-    res.json(
-      data.map((t) => {
-        const driver = driversByIdTag.get(t.idTag);
-        const cp = cpMap.get(String(t.chargePointId));
-        return {
-          ...t,
-          transactionId: t._id,
-          id: t._id,
-          driver: driver ? toDriverSummary(driver) : null,
-          cpId: cp?.cpId,
-          chargePointName: cp?.name || cp?.cpId,
-          chargePoint: cp ? { id: String(cp._id), cpId: cp.cpId, name: cp.name } : null,
-          stationFault: operatorStationFault(t),
-        };
-      }),
-    );
+    const nativeActive = data.map((t) => {
+      const driver = driversByIdTag.get(t.idTag);
+      const cp = cpMap.get(String(t.chargePointId));
+      return {
+        ...t,
+        transactionId: t._id,
+        id: t._id,
+        driver: driver ? toDriverSummary(driver) : null,
+        cpId: cp?.cpId,
+        chargePointName: cp?.name || cp?.cpId,
+        chargePoint: cp ? { id: String(cp._id), cpId: cp.cpId, name: cp.name } : null,
+        stationFault: operatorStationFault(t),
+      };
+    });
+
+    const ocpiActive = ocpiRows.map((s) => mapOcpiSessionRow(s as any, locById, driversByIdTag));
+    res.json([...nativeActive, ...ocpiActive]);
   }),
 );
 
