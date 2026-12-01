@@ -14,6 +14,7 @@ const ocpiSessionSchema = new Schema(
     startDateTime: { type: Date },
     endDateTime: { type: Date },
     kwh: { type: Number, default: 0 },
+    socPercent: { type: Number },
     cdrToken: { type: Schema.Types.Mixed },
     authMethod: { type: String },
     authorizationReference: { type: String, index: true },

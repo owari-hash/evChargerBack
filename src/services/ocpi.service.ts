@@ -492,6 +492,20 @@ export async function syncTariffs(): Promise<{ count: number }> {
   return { count: items.length };
 }
 
+function extractSocFromPeriods(periods: unknown): number | undefined {
+  if (!Array.isArray(periods)) return undefined;
+  for (let i = periods.length - 1; i >= 0; i--) {
+    const dims = (periods[i] as { dimensions?: Array<{ type?: string; volume?: number }> })?.dimensions;
+    if (!Array.isArray(dims)) continue;
+    for (let j = dims.length - 1; j >= 0; j--) {
+      if (dims[j]?.type === 'STATE_OF_CHARGE' && typeof dims[j]?.volume === 'number') {
+        return Math.max(0, Math.min(100, Math.round(dims[j].volume!)));
+      }
+    }
+  }
+  return undefined;
+}
+
 export async function upsertOcpiSession(
   connectionCode: string,
   s: Record<string, unknown>,
@@ -500,6 +514,7 @@ export async function upsertOcpiSession(
 ): Promise<void> {
   const sessionId = String(s.id ?? '');
   if (!sessionId) throw badRequest('Session missing id');
+  const socPercent = extractSocFromPeriods(s.charging_periods);
 
   await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },
@@ -511,6 +526,7 @@ export async function upsertOcpiSession(
         startDateTime: s.start_date_time ? new Date(String(s.start_date_time)) : undefined,
         endDateTime: s.end_date_time ? new Date(String(s.end_date_time)) : undefined,
         kwh: typeof s.kwh === 'number' ? s.kwh : Number(s.kwh ?? 0),
+        ...(socPercent !== undefined ? { socPercent } : {}),
         cdrToken: s.cdr_token,
         authMethod: s.auth_method ? String(s.auth_method) : undefined,
         authorizationReference: s.authorization_reference ? String(s.authorization_reference) : undefined,
@@ -843,6 +859,8 @@ export async function handleSessionPatch(
   if (patch.status !== undefined) update.status = String(patch.status);
   if (patch.end_date_time !== undefined) update.endDateTime = new Date(String(patch.end_date_time));
   if (patch.last_updated !== undefined) update.lastUpdated = new Date(String(patch.last_updated));
+  const socPercent = extractSocFromPeriods(patch.charging_periods);
+  if (socPercent !== undefined) update.socPercent = socPercent;
 
   const updated = await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },

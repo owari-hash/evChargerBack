@@ -94,6 +94,7 @@ const STANDARD_TYPES: Record<string, ConnectorType> = {
 
 const EVSE_STATUS: Record<string, ConnectorStatus> = {
   AVAILABLE: 'Available',
+  PREPARING: 'Preparing',
   CHARGING: 'Charging',
   BLOCKED: 'Unavailable',
   RESERVED: 'Reserved',
@@ -191,7 +192,7 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
 
   const isOnline = evses.some((e) => e.status && e.status !== 'UNKNOWN');
   const availableConnectors = connectors.filter(
-    (c) => c.status === 'Available' && c.availability === 'Operative',
+    (c) => (c.status === 'Available' || c.status === 'Preparing') && c.availability === 'Operative',
   ).length;
 
   let availability: StationAvailability;
@@ -280,6 +281,7 @@ interface RawOcpiSession {
   startDateTime?: Date;
   endDateTime?: Date;
   kwh?: number;
+  socPercent?: number;
   totalCost?: { excl_vat?: number; incl_vat?: number };
   cdrToken?: { uid?: string };
   createdAt?: Date;
@@ -330,6 +332,7 @@ function toDriverSession(
     startTimestamp: (s.startDateTime ?? s.createdAt ?? new Date()).toISOString(),
     stopTimestamp: status === 'Completed' ? s.endDateTime?.toISOString() : undefined,
     energyKwh: Number(kwh.toFixed(3)),
+    lastSocPercent: s.socPercent,
     cost,
     energyCost: cost,
     feeAmount: 0,
@@ -421,11 +424,11 @@ export async function startPartnerSession(
   if (connectorId !== undefined) {
     evse = evses[connectorId - 1];
     if (!evse) throw new DriverError(400, 'Ийм дугаартай холбогч алга.');
-    if (evse.status !== 'AVAILABLE') {
+    if (evse.status !== 'AVAILABLE' && evse.status !== 'PREPARING') {
       throw new DriverError(409, 'Энэ холбогч завгүй байна. Өөр холбогч сонгоно уу.');
     }
   } else {
-    evse = evses.find((e) => e.status === 'AVAILABLE');
+    evse = evses.find((e) => e.status === 'AVAILABLE' || e.status === 'PREPARING');
     if (!evse) throw new DriverError(409, 'Сул холбогч алга байна. Түр хүлээгээд дахин оролдоно уу.');
   }
 
