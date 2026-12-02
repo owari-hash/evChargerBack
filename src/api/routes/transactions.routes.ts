@@ -91,6 +91,10 @@ function mapOcpiSessionRow(
     status: isActive ? 'Active' : 'Completed',
     startTimestamp: (s.startDateTime ?? s.createdAt ?? new Date()).toISOString(),
     stopTimestamp: !isActive && s.endDateTime ? s.endDateTime.toISOString() : undefined,
+    meterStart: 0,
+    meterStop: Math.round(kwh * 1000),
+    lastMeterWh: Math.round(kwh * 1000),
+    energyWh: Math.round(kwh * 1000),
     energyKwh: Number(kwh.toFixed(3)),
     cost,
     totalCost: cost,
@@ -326,8 +330,53 @@ transactionsRouter.get(
 transactionsRouter.get(
   '/:id',
   asyncHandler(async (req, res) => {
-    const tx = await Transaction.findById(Number(req.params.id)).lean();
-    if (!tx) throw notFound('Transaction not found');
+    const rawId = String(req.params.id);
+    const numId = Number(rawId);
+    const tx = Number.isFinite(numId) ? await Transaction.findById(numId).lean() : null;
+
+    if (!tx) {
+      if (env.OCPI_ENABLED) {
+        const ocpiOr: Record<string, unknown>[] = [{ sessionId: rawId }];
+        if (Number.isFinite(numId)) {
+          ocpiOr.unshift({ driverTxId: numId });
+          if (numId < 0) ocpiOr.push({ sessionId: String(-numId) });
+        }
+        const ocpiSession = await OcpiSession.findOne({
+          connectionCode: CHARGER_MN_CODE,
+          $or: ocpiOr,
+        }).lean();
+
+        if (ocpiSession) {
+          const loc = ocpiSession.locationId
+            ? await OcpiLocation.findOne({
+                connectionCode: CHARGER_MN_CODE,
+                locationId: ocpiSession.locationId,
+              })
+                .select('locationId name customName mappedCpId evses.uid')
+                .lean()
+            : null;
+
+          if ((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId) {
+            const clientOid = new Types.ObjectId(req.user.clientId);
+            const hasAccess = loc?.mappedCpId
+              ? await ChargePoint.exists({
+                  cpId: loc.mappedCpId,
+                  $or: [{ clientId: clientOid }, { linkedClientIds: clientOid }],
+                })
+              : null;
+            if (!hasAccess) throw forbidden('Access denied');
+          }
+
+          const idTag = (ocpiSession.cdrToken as { uid?: string } | undefined)?.uid ?? '';
+          const driver = idTag ? await store.findUserByIdTag(idTag) : null;
+          const locById = new Map(loc ? [[loc.locationId, loc as any]] : []);
+          const driversByIdTag = new Map(driver && idTag ? [[idTag, driver as any]] : []);
+          res.json(mapOcpiSessionRow(ocpiSession as any, locById, driversByIdTag));
+          return;
+        }
+      }
+      throw notFound('Transaction not found');
+    }
     if ((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId) {
       const isDirectClient = String(tx.clientId ?? '') === String(req.user.clientId);
       if (!isDirectClient) {
