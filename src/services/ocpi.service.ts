@@ -827,6 +827,33 @@ export async function syncSessions(dateFrom?: string, dateTo?: string): Promise<
   return { count: items.length };
 }
 
+let lastQuickSessionSyncAt = 0;
+let quickSessionSyncInFlight: Promise<void> | null = null;
+
+/**
+ * Pulls the last 15 minutes of OCPI sessions on demand when a driver is polling
+ * `/live` on a partner station, throttled and bounded so `/live` stays fast.
+ */
+export async function syncRecentOcpiSessionsIfStale(minIntervalMs = 2_500): Promise<void> {
+  if (!env.OCPI_ENABLED) return;
+  const now = Date.now();
+  if (now - lastQuickSessionSyncAt < minIntervalMs && !quickSessionSyncInFlight) return;
+  if (!quickSessionSyncInFlight) {
+    lastQuickSessionSyncAt = now;
+    const dateFrom = ocpiTimestamp(new Date(now - 15 * 60_000));
+    quickSessionSyncInFlight = syncSessions(dateFrom)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        quickSessionSyncInFlight = null;
+      });
+  }
+  await Promise.race([
+    quickSessionSyncInFlight,
+    new Promise<void>((resolve) => setTimeout(resolve, 3_500)),
+  ]);
+}
+
 export async function syncCdrs(dateFrom?: string, dateTo?: string): Promise<{ count: number }> {
   const conn = await ensureOcpiConnection();
   if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');

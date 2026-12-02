@@ -39,6 +39,7 @@ import { isInternalTag } from '../../services/wallet.service';
 import { bus } from '../../realtime/events';
 import { getWatch, startWatch, stopWatch } from '../station-watch';
 import { isPartnerStationId, isPartnerTxId, startPartnerSession } from '../partner';
+import { syncRecentOcpiSessionsIfStale } from '../../services/ocpi.service';
 import {
   checkTopUp,
   createTopUp,
@@ -144,12 +145,15 @@ stationRoutes.get(
 stationRoutes.get(
   '/:id/live',
   route(async (req) => {
+    const user = await getCurrentUser(req);
+    if (isPartnerStationId(req.params.id!) && user?.idTag) {
+      await syncRecentOcpiSessionsIfStale(2_500);
+    }
+
     const station = await getStation(req.params.id!);
     if (!station) throw notFound(STATION_NOT_FOUND);
 
     // Signed out, the connector states are still worth showing.
-    const user = await getCurrentUser(req);
-
     let session: ChargingSession | null = null;
     if (user?.idTag) {
       const mine = await listSessionsForIdTag(user.idTag, 10);
