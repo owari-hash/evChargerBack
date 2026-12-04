@@ -183,6 +183,30 @@ export async function verifyEbarimtCustomerNo(
   };
 }
 
+/**
+ * Хялбар бүртгэл: puts an issued B2C receipt straight into the citizen's
+ * e-Barimt account (ITC approveQr) and records the outcome on the receipt, so
+ * a failed registration is visible rather than only logged. Never throws: the
+ * receipt itself is already valid either way.
+ */
+async function registerToConsumer(
+  customerNo: string,
+  qrData: string,
+  record: (easyRegister: { customerNo: string; success: boolean; message: string; at: Date }) => Promise<unknown>,
+): Promise<void> {
+  let result: { success: boolean; message: string };
+  try {
+    result = await itcEasyRegisterService.approveQr(customerNo, qrData);
+  } catch (err) {
+    result = { success: false, message: (err as Error).message };
+  }
+  try {
+    await record({ customerNo, ...result, at: new Date() });
+  } catch (err) {
+    ebarimtLogger.warn({ err: (err as Error).message }, '⚠️ [ITC] could not record approveQr result');
+  }
+}
+
 export function calculateVat(amount: number): number {
   if (!amount || amount <= 0) return 0;
   const vat = amount - amount / 1.1;
@@ -397,12 +421,12 @@ export async function issueEBarimtForTransaction(
 
   let resolvedCustomerNo = options.customerNo?.trim();
   if (resolvedCustomerNo) {
-    if (!/^\d{8}$/.test(resolvedCustomerNo) || BOGUS_EBARIMT_CODES.has(resolvedCustomerNo)) {
-      throw badRequest('Хүчингүй И-Баримтын код байна. Өөрийн Ebarimt систем дэх бодит 8 оронтой кодоо оруулна уу.');
+    if (!/^\d{8,9}$/.test(resolvedCustomerNo) || BOGUS_EBARIMT_CODES.has(resolvedCustomerNo)) {
+      throw badRequest('Хүчингүй И-Баримтын код байна. Өөрийн Ebarimt систем дэх бодит 8-9 оронтой кодоо оруулна уу.');
     }
   } else if (!isB2B && tx.idTag) {
     const driver = await store.findUserByIdTag(tx.idTag).catch(() => null);
-    if (driver?.ebarimtCustomerNo && /^\d{8}$/.test(driver.ebarimtCustomerNo.trim()) && !BOGUS_EBARIMT_CODES.has(driver.ebarimtCustomerNo.trim())) {
+    if (driver?.ebarimtCustomerNo && /^\d{8,9}$/.test(driver.ebarimtCustomerNo.trim()) && !BOGUS_EBARIMT_CODES.has(driver.ebarimtCustomerNo.trim())) {
       resolvedCustomerNo = driver.ebarimtCustomerNo.trim();
     } else if (driver?.phone && /^\d{8}$/.test(driver.phone.trim()) && !BOGUS_EBARIMT_CODES.has(driver.phone.trim())) {
       resolvedCustomerNo = driver.phone.trim();
@@ -484,9 +508,9 @@ export async function issueEBarimtForTransaction(
 
     // Call ITC approveQr (api-1787241649037) to register directly into consumer's Ebarimt account
     if (resolvedCustomerNo && ebarimtData.qrData) {
-      itcEasyRegisterService.approveQr(resolvedCustomerNo, ebarimtData.qrData).catch((err) => {
-        ebarimtLogger.warn({ err: (err as Error).message }, '⚠️ [ITC] approveQr non-blocking error');
-      });
+      void registerToConsumer(resolvedCustomerNo, ebarimtData.qrData, (easyRegister) =>
+        Transaction.updateOne({ _id: transactionId }, { $set: { 'ebarimt.easyRegister': easyRegister } }),
+      );
     }
 
     return tx;
@@ -634,10 +658,10 @@ export async function issueEBarimtForPayment(
     );
 
     // Call ITC approveQr (api-1787241649037) to register directly into consumer's Ebarimt account
-    if (payload.customerNo && ebarimtData.qrData) {
-      itcEasyRegisterService.approveQr(payload.customerNo, ebarimtData.qrData).catch((err) => {
-        ebarimtLogger.warn({ err: (err as Error).message }, '⚠️ [ITC] approveQr non-blocking error');
-      });
+    if (!isB2B && payload.customerNo && ebarimtData.qrData) {
+      void registerToConsumer(payload.customerNo, ebarimtData.qrData, (easyRegister) =>
+        Payment.updateOne({ _id: payment._id }, { $set: { 'ebarimt.easyRegister': easyRegister } }),
+      );
     }
 
     return payment;
@@ -1032,6 +1056,8 @@ export interface EbarimtReceiptRow {
   driver?: { name?: string; phone?: string } | null;
   rawResponse?: unknown;
   returnResponse?: unknown;
+  /** Хялбар бүртгэл: whether ITC approveQr put this receipt in the citizen's account. */
+  easyRegister?: { customerNo?: string; success?: boolean; message?: string; at?: string | Date };
 }
 
 export interface EbarimtListResult {
@@ -1232,6 +1258,7 @@ export async function listEbarimtReceipts(params: EbarimtListParams): Promise<Eb
       totalVAT: vat,
       merchantTin: eb.merchantTin || '',
       customerNo: eb.customerNo,
+      easyRegister: (eb as { easyRegister?: EbarimtReceiptRow['easyRegister'] }).easyRegister,
       customerTin: eb.customerTin,
       issuedAt: eb.issuedAt ? new Date(eb.issuedAt).toISOString() : (t.createdAt ? new Date(t.createdAt).toISOString() : undefined),
       returnedAt: eb.returnedAt ? new Date(eb.returnedAt).toISOString() : undefined,
@@ -1279,6 +1306,7 @@ export async function listEbarimtReceipts(params: EbarimtListParams): Promise<Eb
       totalVAT: vat,
       merchantTin: eb.merchantTin || '',
       customerNo: eb.customerNo,
+      easyRegister: (eb as { easyRegister?: EbarimtReceiptRow['easyRegister'] }).easyRegister,
       customerTin: eb.customerTin,
       issuedAt: eb.issuedAt ? new Date(eb.issuedAt).toISOString() : (p.createdAt ? new Date(p.createdAt).toISOString() : undefined),
       returnedAt: eb.returnedAt ? new Date(eb.returnedAt).toISOString() : undefined,

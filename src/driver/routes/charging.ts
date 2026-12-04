@@ -450,7 +450,7 @@ sessionRoutes.post(
 
     const rawNo = customerNo?.trim() || user.ebarimtCustomerNo?.trim() || user.phone?.trim();
     const resolvedCustomerNo =
-      type === 'B2C_RECEIPT' && rawNo && /^\d{8}$/.test(rawNo) ? rawNo : undefined;
+      type === 'B2C_RECEIPT' && rawNo && /^\d{8,9}$/.test(rawNo) ? rawNo : undefined;
 
     const session = await requestEBarimt(transactionId, {
       type,

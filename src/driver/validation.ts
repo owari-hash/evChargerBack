@@ -120,9 +120,9 @@ const BOGUS_EBARIMT_CODES = new Set([
 export const ebarimtCustomerNoSchema = z
   .string()
   .trim()
-  .regex(/^\d{8}$/, 'И-Баримтын хэрэглэгчийн код яг 8 оронтой тоо байх ёстой')
+  .regex(/^\d{8,9}$/, 'И-Баримтын хэрэглэгчийн код 8-9 оронтой тоо байх ёстой')
   .refine((val) => !BOGUS_EBARIMT_CODES.has(val), {
-    message: 'Хүчингүй код байна. Өөрийн Ebarimt систем дэх бодит 8 оронтой кодоо оруулна уу.',
+    message: 'Хүчингүй код байна. Өөрийн Ebarimt систем дэх бодит 8-9 оронтой кодоо оруулна уу.',
   })
   .optional()
   .or(z.literal(''));

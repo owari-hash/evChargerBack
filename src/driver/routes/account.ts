@@ -9,6 +9,7 @@ import { DRIVER_GUIDES, FAVORITES_MAX, store, type DriverGuide, type StoredUser 
 import { getStation } from '../charging';
 import { changePinSchema, normalizePhone, updateProfileSchema } from '../validation';
 import { verifyEbarimtCustomerNo, verifyTaxpayer } from '../../services/ebarimt.service';
+import { itcEasyRegisterService } from '../../services/itc-easy-register.service';
 
 export const accountRoutes = Router();
 
@@ -171,6 +172,40 @@ accountRoutes.post(
     );
     const result = await verifyEbarimtCustomerNo(body.code, user.phone);
     return { ok: true, result };
+  }),
+);
+
+/**
+ * Хялбар бүртгэл: finds the driver's e-Barimt customer code from the phone
+ * number they sign in with (already proven by SMS), so they need not look it
+ * up in the e-Barimt app. Nothing is saved here: the app shows the code and
+ * the driver saves it through PATCH /profile, which verifies it again.
+ */
+accountRoutes.get(
+  '/ebarimt/lookup',
+  route(async (req) => {
+    const user = await requireUser(req);
+    guard(req, `ebarimt-lookup:${user.id}`, 20, HOUR);
+    // Stored as +976XXXXXXXX; e-Barimt knows the 8-digit local number.
+    const local = (user.phone ?? '').replace(/\D/g, '').replace(/^976(?=\d{8}$)/, '');
+    if (!/^\d{8}$/.test(local)) {
+      throw badRequest('Таны бүртгэлд Монгол утасны дугаар алга байна');
+    }
+    const profile = await itcEasyRegisterService.getProfile({ phoneNum: local });
+    const code = profile.loginName?.trim();
+    if (!profile.valid || !code) {
+      return {
+        ok: true,
+        found: false,
+        message: 'Энэ утасны дугаараар И-Баримтад бүртгэл олдсонгүй. Кодоо гараар оруулна уу.',
+      };
+    }
+    // ITC's documented example answers with a masked code ("11***475"). Then
+    // the account exists but the driver must type the full code themselves.
+    if (!/^\d{8,9}$/.test(code)) {
+      return { ok: true, found: true, masked: code };
+    }
+    return { ok: true, found: true, customerNo: code };
   }),
 );
 

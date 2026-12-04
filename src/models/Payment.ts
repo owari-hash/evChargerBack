@@ -153,6 +153,13 @@ const paymentSchema = new Schema(
       returnedBy: { type: String },
       error: { type: String },
       rawResponse: { type: Schema.Types.Mixed },
+      /** Хялбар бүртгэл: ITC approveQr outcome for this receipt. */
+      easyRegister: {
+        customerNo: { type: String },
+        success: { type: Boolean },
+        message: { type: String },
+        at: { type: Date },
+      },
     },
   },
   {
