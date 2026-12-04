@@ -43,6 +43,10 @@ export interface StoredUser {
   locale: string;
   /** Bumped on PIN reset or change so existing session cookies stop validating. */
   tokenVersion: number;
+  /** Version of the Terms of Service the driver last accepted. */
+  termsAcceptedVersion?: string;
+  /** ISO timestamp when the driver accepted `termsAcceptedVersion`. */
+  termsAcceptedAt?: string;
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
@@ -77,6 +81,8 @@ export interface NewUser {
   name?: string;
   pinHash?: string;
   locale?: string;
+  termsAcceptedVersion?: string;
+  termsAcceptedAt?: string;
 }
 
 export interface NewToken {
@@ -114,6 +120,8 @@ const driverUserSchema = new Schema(
     favoriteStations: { type: [String], default: undefined },
     locale: { type: String, default: 'en' },
     tokenVersion: { type: Number, default: 0 },
+    termsAcceptedVersion: { type: String, trim: true },
+    termsAcceptedAt: { type: Date },
     lastLoginAt: { type: Date },
   },
   { timestamps: true, collection: 'driverusers' },
@@ -174,6 +182,8 @@ export interface DriverUserDoc {
   ebarimtCustomerNo?: string;
   locale: string;
   tokenVersion: number;
+  termsAcceptedVersion?: string;
+  termsAcceptedAt?: Date;
   lastLoginAt?: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -222,6 +232,8 @@ function toUser(doc: DriverUserDoc): StoredUser {
     pendingGuides: doc.pendingGuides?.length ? [...doc.pendingGuides] : undefined,
     locale: doc.locale ?? 'en',
     tokenVersion: doc.tokenVersion ?? 0,
+    termsAcceptedVersion: doc.termsAcceptedVersion || undefined,
+    termsAcceptedAt: doc.termsAcceptedAt?.toISOString(),
     createdAt: doc.createdAt?.toISOString() ?? new Date().toISOString(),
     updatedAt: doc.updatedAt?.toISOString() ?? new Date().toISOString(),
     lastLoginAt: doc.lastLoginAt?.toISOString(),
@@ -247,7 +259,7 @@ function toToken(doc: VerificationTokenDoc): StoredToken {
 function toUpdate(patch: Partial<StoredUser>): Record<string, unknown> {
   const update: Record<string, unknown> = {};
   const unset: Record<string, 1> = {};
-  const dates = ['emailVerifiedAt', 'phoneVerifiedAt', 'lastLoginAt', 'pinLockedUntil'];
+  const dates = ['emailVerifiedAt', 'phoneVerifiedAt', 'lastLoginAt', 'pinLockedUntil', 'termsAcceptedAt'];
 
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'id' || key === 'createdAt' || key === 'updatedAt') continue;
@@ -379,6 +391,8 @@ export const store = {
       name: input.name,
       pinHash: input.pinHash,
       locale: input.locale ?? 'en',
+      termsAcceptedVersion: input.termsAcceptedVersion,
+      termsAcceptedAt: input.termsAcceptedAt ? new Date(input.termsAcceptedAt) : undefined,
       // A brand-new driver: every first-run guide is still to be shown.
       pendingGuides: [...DRIVER_GUIDES],
     });

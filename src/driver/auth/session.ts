@@ -2,8 +2,9 @@ import type { CookieOptions, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../../config/env';
 import { isProduction, sessionSecret } from '../config';
-import { driverLogger, unauthorized } from '../http';
+import { DriverError, driverLogger, unauthorized } from '../http';
 import { store, type StoredUser } from '../store';
+import { hasAcceptedCurrentTerms } from '../terms';
 import type { PublicUser } from '../types';
 
 /**
@@ -104,9 +105,17 @@ async function loadUser(req: Request): Promise<StoredUser | null> {
   }
 }
 
-export async function requireUser(req: Request): Promise<StoredUser> {
+export async function requireUser(
+  req: Request,
+  options?: { allowUnacceptedTerms?: boolean },
+): Promise<StoredUser> {
   const user = await getCurrentUser(req);
   if (!user) throw unauthorized();
+  if (!options?.allowUnacceptedTerms && req.method !== 'GET' && !hasAcceptedCurrentTerms(user)) {
+    throw new DriverError(403, 'Үргэлжлүүлэхийн тулд үйлчилгээний нөхцөлийг зөвшөөрнө үү', {
+      code: 'TERMS_NOT_ACCEPTED',
+    });
+  }
   return user;
 }
 
@@ -126,6 +135,9 @@ export function toPublicUser(user: StoredUser, isInternal?: boolean): PublicUser
     ebarimtCustomerNo: user.ebarimtCustomerNo,
     pendingGuides: user.pendingGuides ?? [],
     locale: user.locale ?? 'en',
+    termsAccepted: hasAcceptedCurrentTerms(user),
+    termsVersion: user.termsAcceptedVersion,
+    termsAcceptedAt: user.termsAcceptedAt,
     createdAt: user.createdAt,
     lastLoginAt: user.lastLoginAt,
   };

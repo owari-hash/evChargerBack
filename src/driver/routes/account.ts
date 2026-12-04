@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { clearedPinLock, hashPin, verifyPin } from '../auth/pin';
 import { requireUser, setSessionCookie, toPublicUser } from '../auth/session';
+import { isInternalDriver } from '../../services/wallet.service';
+import { CURRENT_TERMS_VERSION } from '../terms';
 import { badRequest, conflict, guard, HOUR, notFound, parseBody, route } from '../http';
 import { DRIVER_GUIDES, FAVORITES_MAX, store, type DriverGuide, type StoredUser } from '../store';
 import { getStation } from '../charging';
@@ -16,7 +18,7 @@ const ACCOUNT_NOT_FOUND = 'Таны бүртгэлийг олсонгүй';
 accountRoutes.delete(
   '/',
   route(async (req) => {
-    const user = await requireUser(req);
+    const user = await requireUser(req, { allowUnacceptedTerms: true });
     const updated = await store.updateUser(user.id, {
       isActive: false,
       idTag: undefined,
@@ -24,6 +26,36 @@ accountRoutes.delete(
     });
     if (!updated) throw notFound(ACCOUNT_NOT_FOUND);
     return { ok: true, message: 'Бүртгэл амжилттай устгагдлаа' };
+  }),
+);
+
+const acceptTermsSchema = z.object({
+  accepted: z.literal(true, { message: 'Үргэлжлүүлэхийн тулд нөхцөлийг зөвшөөрнө үү' }),
+});
+
+/** Records explicit acceptance of the current Terms of Service version. */
+accountRoutes.post(
+  '/terms/accept',
+  route(async (req) => {
+    const user = await requireUser(req, { allowUnacceptedTerms: true });
+    parseBody(req, acceptTermsSchema);
+
+    const acceptedAt = new Date().toISOString();
+    const updated = await store.updateUser(user.id, {
+      termsAcceptedVersion: CURRENT_TERMS_VERSION,
+      termsAcceptedAt: acceptedAt,
+    });
+    if (!updated) throw notFound(ACCOUNT_NOT_FOUND);
+
+    const isInternal = await isInternalDriver(updated.id);
+    return {
+      ok: true,
+      user: toPublicUser(updated, isInternal),
+      confirmation: {
+        version: CURRENT_TERMS_VERSION,
+        acceptedAt,
+      },
+    };
   }),
 );
 

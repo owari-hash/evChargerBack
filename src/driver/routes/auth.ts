@@ -39,6 +39,7 @@ import {
   TOKEN_TTL_MINUTES,
 } from '../auth/tokens';
 import { ensureChargeTag } from '../charge-tag';
+import { CURRENT_TERMS_VERSION } from '../terms';
 import { devExposeTokens } from '../config';
 import {
   badRequest,
@@ -226,11 +227,14 @@ authRoutes.post(
 
     let user: StoredUser;
     try {
+      const now = new Date().toISOString();
       user = await store.createUser({
         phone: ticket.phone,
         // The ticket is the proof: it is only issued for a code that came back.
-        phoneVerifiedAt: new Date().toISOString(),
+        phoneVerifiedAt: now,
         pinHash: await hashPin(body.pin),
+        termsAcceptedVersion: CURRENT_TERMS_VERSION,
+        termsAcceptedAt: now,
       });
     } catch (err) {
       // Two requests with the same ticket racing past the check above.

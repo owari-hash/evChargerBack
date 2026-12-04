@@ -190,6 +190,12 @@ export interface PublicUser {
   /** First-run guides still to show this driver: 'app' and/or 'web'. */
   pendingGuides: string[];
   locale: string;
+  /** True when the driver has accepted the current Terms of Service version. */
+  termsAccepted: boolean;
+  /** The Terms of Service version accepted by this driver, if any. */
+  termsVersion?: string;
+  /** ISO timestamp when the driver accepted the terms, if any. */
+  termsAcceptedAt?: string;
   createdAt: string;
   lastLoginAt?: string;
 }
