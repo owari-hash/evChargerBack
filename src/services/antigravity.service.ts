@@ -55,7 +55,7 @@ function getMcpConfigPaths(): string[] {
   const home = os.homedir();
   return [
     path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
-    path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
+    path.join(home, '.gemini', 'config', 'mcp_config.json'),
   ];
 }
 
@@ -80,51 +80,64 @@ export function checkMcpConfigured(): boolean {
   return false;
 }
 
-export async function connectFigmaMcp(mcpUrl?: string): Promise<{
+export async function connectFigmaMcp(mcpUrl?: string, figmaToken?: string): Promise<{
   connected: boolean;
   configPath: string;
   note: string;
 }> {
   const cfg = await ensureAntigravityConfig();
+  const withSecret = await AntigravityConfig.findById('default').select('+figmaToken');
   const targetUrl = (mcpUrl || cfg.figmaMcpUrl || 'https://mcp.figma.com/mcp').trim();
-  const configPath = getMcpConfigPaths()[0];
-  const dir = path.dirname(configPath);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const effectiveToken = (figmaToken?.trim() || withSecret?.figmaToken?.trim() || '').trim();
 
-  let parsed: Record<string, unknown> = {};
-  if (existsSync(configPath)) {
-    try {
-      parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-    } catch {
-      parsed = {};
+  const paths = getMcpConfigPaths();
+  for (const configPath of paths) {
+    const dir = path.dirname(configPath);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+
+    let parsed: Record<string, unknown> = {};
+    if (existsSync(configPath)) {
+      try {
+        parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      } catch {
+        parsed = {};
+      }
     }
-  }
 
-  const mcpServers = (parsed.mcpServers && typeof parsed.mcpServers === 'object'
-    ? parsed.mcpServers
-    : {}) as Record<string, unknown>;
+    const mcpServers = (parsed.mcpServers && typeof parsed.mcpServers === 'object'
+      ? parsed.mcpServers
+      : {}) as Record<string, unknown>;
 
-  if (!mcpServers.figma && !mcpServers.figma_figma) {
-    mcpServers.figma = { serverUrl: targetUrl };
+    const entry: Record<string, unknown> = { serverUrl: targetUrl };
+    if (effectiveToken) {
+      entry.headers = { 'X-Figma-Token': effectiveToken };
+    }
+    mcpServers.figma = entry;
+    parsed.mcpServers = mcpServers;
+    writeFileSync(configPath, JSON.stringify(parsed, null, 2), 'utf8');
   }
-  parsed.mcpServers = mcpServers;
-  writeFileSync(configPath, JSON.stringify(parsed, null, 2), 'utf8');
 
   cfg.figmaMcpUrl = targetUrl;
+  if (figmaToken?.trim()) {
+    cfg.figmaToken = figmaToken.trim();
+  }
   cfg.mcpConnected = true;
   cfg.lastCheckedAt = new Date();
-  cfg.lastStatusNote = `Figma MCP тохиргоо ${configPath} дээр холбогдлоо.`;
+  cfg.lastStatusNote = effectiveToken
+    ? `Figma MCP токентойгоо ${paths[0]} дээр холбогдлоо.`
+    : `Figma MCP тохиргоо ${paths[0]} дээр бичигдлээ (токен оруулаагүй).`;
   await cfg.save();
 
   return {
     connected: true,
-    configPath,
+    configPath: paths[0],
     note: cfg.lastStatusNote,
   };
 }
 
 export async function getAntigravityServerStatus() {
   const cfg = await ensureAntigravityConfig();
+  const withSecret = await AntigravityConfig.findById('default').select('+figmaToken').lean();
   const binary = resolveAgyBinary(cfg.agyBinaryPath);
 
   let agyInstalled = false;
@@ -153,6 +166,7 @@ export async function getAntigravityServerStatus() {
 
   return {
     config: cfg.toJSON(),
+    hasFigmaToken: Boolean(withSecret?.figmaToken?.trim()),
     agyInstalled,
     agyVersion,
     mcpConfigured,
@@ -185,6 +199,7 @@ function executeAgyForMessage(params: {
   assistantMsgId: string;
   prompt: string;
   fileKeyHint: string;
+  figmaToken?: string;
   binary: string;
   skipPermissions: boolean;
   createdBy?: string;
@@ -203,9 +218,14 @@ function executeAgyForMessage(params: {
   const args = ['-p', systemContext, '--output-format', 'json'];
   if (params.skipPermissions) args.push('--dangerously-skip-permissions');
 
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (params.figmaToken) {
+    childEnv.FIGMA_ACCESS_TOKEN = params.figmaToken;
+  }
+
   const child = spawn(params.binary, args, {
     cwd: process.cwd(),
-    env: process.env,
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -318,10 +338,12 @@ export async function startAntigravityChat(params: {
     createdBy: params.createdBy,
   });
 
+  const withSecret = await AntigravityConfig.findById('default').select('+figmaToken').lean();
   executeAgyForMessage({
     assistantMsgId: String(assistantMsg._id),
     prompt: params.message.trim(),
     fileKeyHint: normalizeFigmaFileKey(params.figmaFileKey || cfg.figmaFileKey || ''),
+    figmaToken: withSecret?.figmaToken?.trim() || undefined,
     binary: resolveAgyBinary(cfg.agyBinaryPath),
     skipPermissions: !cfg.requireApproval,
     createdBy: params.createdBy,
@@ -353,6 +375,7 @@ export async function decideAntigravityApproval(params: {
   }
 
   const cfg = await ensureAntigravityConfig();
+  const withSecret = await AntigravityConfig.findById('default').select('+figmaToken').lean();
   msg.status = 'PENDING';
   msg.deniedActions = [];
   msg.content = 'Зөвшөөрөгдлөө. Antigravity ажиллаж байна...';
@@ -362,6 +385,7 @@ export async function decideAntigravityApproval(params: {
     assistantMsgId: String(msg._id),
     prompt: msg.originalPrompt || msg.content,
     fileKeyHint: normalizeFigmaFileKey(cfg.figmaFileKey || ''),
+    figmaToken: withSecret?.figmaToken?.trim() || undefined,
     binary: resolveAgyBinary(cfg.agyBinaryPath),
     skipPermissions: true,
     createdBy: params.createdBy,

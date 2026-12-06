@@ -55,6 +55,7 @@ const updateConfigSchema = z.object({
   agyBinaryPath: z.string().trim().min(1).max(200).optional(),
   figmaFileKey: z.string().trim().max(128).optional(),
   figmaMcpUrl: z.string().trim().max(300).optional(),
+  figmaToken: z.string().trim().max(300).optional(),
   autoConnectMcp: z.boolean().optional(),
   requireApproval: z.boolean().optional(),
 });
@@ -73,12 +74,16 @@ antigravityRouter.put(
       { $set: body },
       { new: true },
     );
+    if (body.figmaToken) {
+      await connectFigmaMcp(updated?.figmaMcpUrl, body.figmaToken);
+    }
     res.json({ config: updated?.toJSON() });
   }),
 );
 
 const connectMcpSchema = z.object({
   figmaMcpUrl: z.string().trim().max(300).optional(),
+  figmaToken: z.string().trim().max(300).optional(),
 });
 
 antigravityRouter.post(
@@ -86,7 +91,7 @@ antigravityRouter.post(
   validate(connectMcpSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof connectMcpSchema>;
-    const result = await connectFigmaMcp(body.figmaMcpUrl);
+    const result = await connectFigmaMcp(body.figmaMcpUrl, body.figmaToken);
     res.json(result);
   }),
 );

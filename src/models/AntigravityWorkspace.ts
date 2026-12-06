@@ -6,6 +6,7 @@ const antigravityConfigSchema = new Schema(
     agyBinaryPath: { type: String, trim: true, default: 'agy' },
     figmaFileKey: { type: String, trim: true, default: '' },
     figmaMcpUrl: { type: String, trim: true, default: 'https://mcp.figma.com/mcp' },
+    figmaToken: { type: String, select: false, default: '' },
     autoConnectMcp: { type: Boolean, default: true },
     requireApproval: { type: Boolean, default: true },
     mcpConnected: { type: Boolean, default: false },
