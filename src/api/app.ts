@@ -46,6 +46,7 @@ import { partnerRouter } from './routes/partner.routes';
 import { partnerMerchantsRouter } from './routes/partner-merchants.routes';
 import { powerMonitoringRouter } from './routes/powerMonitoring.routes';
 import { facebookRouter } from './routes/facebook.routes';
+import { antigravityRouter } from './routes/antigravity.routes';
 import { ocpiRouter } from './routes/ocpi.routes';
 import { ocpiAdminRouter } from './routes/ocpiAdmin.routes';
 
@@ -199,6 +200,7 @@ export function createApp(): Express {
   api.use('/partner-merchants', partnerMerchantsRouter);
   api.use('/power-monitoring', powerMonitoringRouter);
   api.use('/facebook', facebookRouter);
+  api.use('/antigravity', antigravityRouter);
   api.use('/ocpi', ocpiAdminRouter);
 
   app.use(base || '/', api);
