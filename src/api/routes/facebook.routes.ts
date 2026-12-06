@@ -15,6 +15,7 @@ import {
   handleFacebookWebhookPayload,
   publishToFacebookPage,
   regeneratePostImage,
+  republishToFacebookPage,
   resolvePageAccessToken,
   startFacebookPostGeneration,
   syncAndReplyRecentComments,
@@ -345,6 +346,14 @@ facebookRouter.post(
   asyncHandler(async (req, res) => {
     const post = await publishToFacebookPage(req.params.id);
     res.json({ post: post.toJSON() });
+  }),
+);
+
+facebookRouter.post(
+  '/posts/:id/republish',
+  asyncHandler(async (req, res) => {
+    const result = await republishToFacebookPage(req.params.id);
+    res.json({ post: result.post.toJSON(), oldDeleted: result.oldDeleted });
   }),
 );
 

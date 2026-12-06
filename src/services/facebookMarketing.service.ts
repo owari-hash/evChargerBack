@@ -526,6 +526,39 @@ export async function verifyPublishedFacebookPost(postId: string): Promise<{
   return { post, verification };
 }
 
+export async function republishToFacebookPage(postId: string): Promise<{
+  post: FacebookPostDoc;
+  oldDeleted: boolean;
+}> {
+  const post = await FacebookPost.findById(postId);
+  if (!post) throw notFound('Facebook post not found');
+
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken');
+  if (!cfg?.pageId || !cfg.pageAccessToken) {
+    throw badRequest('Facebook Page ID болон Page Access Token тохируулаагүй байна.');
+  }
+
+  let oldDeleted = false;
+  if (post.fbPostId) {
+    try {
+      const delRes = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(post.fbPostId)}?access_token=${encodeURIComponent(cfg.pageAccessToken)}`,
+        { method: 'DELETE' },
+      );
+      oldDeleted = delRes.ok;
+      if (!delRes.ok) {
+        const body = await delRes.text().catch(() => '');
+        logger.warn({ postId, oldFbPostId: post.fbPostId, status: delRes.status, body }, 'Could not delete old Facebook post before republishing');
+      }
+    } catch (err) {
+      logger.warn({ postId, oldFbPostId: post.fbPostId, err: err instanceof Error ? err.message : String(err) }, 'Error deleting old Facebook post before republishing');
+    }
+  }
+
+  const republished = await publishToFacebookPage(postId);
+  return { post: republished, oldDeleted };
+}
+
 export async function publishToFacebookPage(postId: string): Promise<FacebookPostDoc> {
   const post = await FacebookPost.findById(postId);
   if (!post) throw notFound('Facebook post not found');
