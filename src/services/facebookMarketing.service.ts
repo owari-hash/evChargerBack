@@ -446,6 +446,86 @@ export async function resolvePageAccessToken(pageId: string, token: string): Pro
   }
 }
 
+export async function verifyPostOnGraphApi(
+  fbPostId: string,
+  pageAccessToken: string,
+  pageId?: string,
+): Promise<{
+  ok: boolean;
+  isPublished?: boolean;
+  isHidden?: boolean;
+  privacyValue?: string;
+  inPageFeed?: boolean;
+  permalinkUrl?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(fbPostId)}?fields=id,is_published,is_hidden,privacy,permalink_url&access_token=${encodeURIComponent(pageAccessToken)}`,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      is_published?: boolean;
+      is_hidden?: boolean;
+      privacy?: { value?: string };
+      permalink_url?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      return { ok: false, error: data.error?.message || `Graph API HTTP ${res.status}` };
+    }
+
+    let inPageFeed: boolean | undefined;
+    if (pageId) {
+      try {
+        const feedRes = await fetch(
+          `https://graph.facebook.com/${GRAPH_API_VERSION}/${encodeURIComponent(pageId)}/feed?fields=id,is_published,is_hidden&limit=15&access_token=${encodeURIComponent(pageAccessToken)}`,
+        );
+        if (feedRes.ok) {
+          const feedData = (await feedRes.json().catch(() => ({}))) as {
+            data?: Array<{ id?: string }>;
+          };
+          inPageFeed = Boolean(feedData.data?.some((item) => item.id === fbPostId));
+        }
+      } catch {
+        // Non-fatal: feed check is best-effort
+      }
+    }
+
+    return {
+      ok: true,
+      isPublished: data.is_published,
+      isHidden: data.is_hidden,
+      privacyValue: data.privacy?.value,
+      inPageFeed,
+      permalinkUrl: data.permalink_url,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function verifyPublishedFacebookPost(postId: string): Promise<{
+  post: FacebookPostDoc;
+  verification: Awaited<ReturnType<typeof verifyPostOnGraphApi>>;
+}> {
+  const post = await FacebookPost.findById(postId);
+  if (!post) throw notFound('Facebook post not found');
+  if (!post.fbPostId) throw badRequest('Энэ пост Facebook дээр нийтлэгдээгүй байна.');
+
+  const cfg = await FacebookConfig.findById('default').select('+pageAccessToken');
+  if (!cfg?.pageAccessToken) throw badRequest('Page Access Token тохируулаагүй байна.');
+
+  const verification = await verifyPostOnGraphApi(post.fbPostId, cfg.pageAccessToken, cfg.pageId);
+  if (verification.permalinkUrl) post.fbPermalink = verification.permalinkUrl;
+  if (verification.isPublished !== undefined) post.fbIsPublished = verification.isPublished;
+  if (verification.isHidden !== undefined) post.fbIsHidden = verification.isHidden;
+  post.fbVerifiedAt = new Date();
+  await post.save();
+
+  return { post, verification };
+}
+
 export async function publishToFacebookPage(postId: string): Promise<FacebookPostDoc> {
   const post = await FacebookPost.findById(postId);
   if (!post) throw notFound('Facebook post not found');
@@ -502,6 +582,34 @@ export async function publishToFacebookPage(postId: string): Promise<FacebookPos
     post.fbPermalink = fbId ? `https://www.facebook.com/${fbId}` : undefined;
     post.publishedAt = new Date();
     post.error = undefined;
+
+    if (fbId) {
+      const verification = await verifyPostOnGraphApi(fbId, cfg.pageAccessToken, cfg.pageId);
+      if (verification.permalinkUrl) {
+        post.fbPermalink = verification.permalinkUrl;
+      }
+      if (verification.isPublished !== undefined) {
+        post.fbIsPublished = verification.isPublished;
+      }
+      if (verification.isHidden !== undefined) {
+        post.fbIsHidden = verification.isHidden;
+      }
+      post.fbVerifiedAt = new Date();
+      logger.info(
+        {
+          postId: String(post._id),
+          fbPostId: fbId,
+          isPublished: verification.isPublished,
+          isHidden: verification.isHidden,
+          privacyValue: verification.privacyValue,
+          inPageFeed: verification.inPageFeed,
+          permalinkUrl: post.fbPermalink,
+          verifyError: verification.error,
+        },
+        'Facebook post published and checked via Graph API',
+      );
+    }
+
     await post.save();
 
     cfg.lastPublishedAt = new Date();

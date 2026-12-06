@@ -20,6 +20,7 @@ import {
   syncAndReplyRecentComments,
   syncFacebookInsights,
   triggerN8nWebhook,
+  verifyPublishedFacebookPost,
 } from '../../services/facebookMarketing.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
 
@@ -344,6 +345,14 @@ facebookRouter.post(
   asyncHandler(async (req, res) => {
     const post = await publishToFacebookPage(req.params.id);
     res.json({ post: post.toJSON() });
+  }),
+);
+
+facebookRouter.post(
+  '/posts/:id/verify',
+  asyncHandler(async (req, res) => {
+    const result = await verifyPublishedFacebookPost(req.params.id);
+    res.json({ post: result.post.toJSON(), verification: result.verification });
   }),
 );
 
