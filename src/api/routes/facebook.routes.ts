@@ -3,8 +3,8 @@ import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
-import { notFound, unauthorized } from '../../lib/errors';
-import { UPLOADS_ROOT } from '../../lib/uploads';
+import { badRequest, notFound, unauthorized } from '../../lib/errors';
+import { imageUpload, UPLOADS_ROOT, uploadUrl } from '../../lib/uploads';
 import { FacebookConfig } from '../../models/FacebookConfig';
 import { FacebookInteraction } from '../../models/FacebookInteraction';
 import { FacebookPost } from '../../models/FacebookPost';
@@ -262,6 +262,45 @@ facebookRouter.post(
       source: 'ADMIN_GEMINI',
     });
     res.status(202).json({ post: post.toJSON() });
+  }),
+);
+
+const manualPostSchema = z.object({
+  topic: z.string().trim().max(200).optional(),
+  caption: z.string().trim().min(1, 'Постын текст оруулна уу').max(5000),
+  publishImmediately: z.coerce.boolean().optional().default(false),
+});
+
+facebookRouter.post(
+  '/posts',
+  imageUpload('facebook'),
+  asyncHandler(async (req, res) => {
+    const parsed = manualPostSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw badRequest(parsed.error.issues[0]?.message ?? 'Буруу өгөгдөл');
+    }
+
+    const { topic, caption, publishImmediately } = parsed.data;
+    const derivedTopic =
+      topic && topic.length > 0
+        ? topic
+        : caption.split(/\r?\n/)[0].slice(0, 80) || 'Гар аргаар нэмсэн пост';
+
+    let post = await FacebookPost.create({
+      topic: derivedTopic,
+      caption,
+      imageFilename: req.file?.filename,
+      imageUrl: req.file ? uploadUrl('facebook', req.file.filename) : undefined,
+      status: 'DRAFT',
+      source: 'ADMIN_MANUAL',
+      createdBy: req.user?.email,
+    });
+
+    if (publishImmediately) {
+      post = await publishToFacebookPage(String(post._id));
+    }
+
+    res.status(201).json({ post: post.toJSON() });
   }),
 );
 

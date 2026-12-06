@@ -16,7 +16,7 @@ const facebookPostSchema = new Schema(
     },
     source: {
       type: String,
-      enum: ['ADMIN_GEMINI', 'N8N'],
+      enum: ['ADMIN_GEMINI', 'ADMIN_MANUAL', 'N8N'],
       default: 'ADMIN_GEMINI',
     },
     fbPostId: { type: String },
