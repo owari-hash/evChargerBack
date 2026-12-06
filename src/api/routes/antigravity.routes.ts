@@ -13,6 +13,7 @@ import {
 import {
   connectFigmaMcp,
   createFacebookPostFromLibraryAsset,
+  decideAntigravityApproval,
   ensureAntigravityConfig,
   FIGMA_LIBRARY_DIR,
   getAntigravityServerStatus,
@@ -55,6 +56,7 @@ const updateConfigSchema = z.object({
   figmaFileKey: z.string().trim().max(128).optional(),
   figmaMcpUrl: z.string().trim().max(300).optional(),
   autoConnectMcp: z.boolean().optional(),
+  requireApproval: z.boolean().optional(),
 });
 
 antigravityRouter.put(
@@ -123,6 +125,24 @@ antigravityRouter.delete(
   asyncHandler(async (_req, res) => {
     await AntigravityMessage.deleteMany({});
     res.json({ ok: true });
+  }),
+);
+
+const decisionSchema = z.object({
+  approve: z.boolean(),
+});
+
+antigravityRouter.post(
+  '/messages/:id/decision',
+  validate(decisionSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof decisionSchema>;
+    const message = await decideAntigravityApproval({
+      messageId: req.params.id,
+      approve: body.approve,
+      createdBy: req.user?.email,
+    });
+    res.json({ message });
   }),
 );
 

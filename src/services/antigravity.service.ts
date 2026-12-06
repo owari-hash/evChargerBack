@@ -160,9 +160,9 @@ export async function getAntigravityServerStatus() {
   };
 }
 
-function extractAgyOutput(rawStdout: string): string {
+function parseAgyEnvelope(rawStdout: string): { text: string; deniedActions: string[] } {
   const trimmed = rawStdout.trim();
-  if (!trimmed) return '';
+  if (!trimmed) return { text: '', deniedActions: [] };
   try {
     const parsed = JSON.parse(trimmed) as {
       response?: string;
@@ -171,16 +171,120 @@ function extractAgyOutput(rawStdout: string): string {
       message?: string;
       denied_actions?: Array<{ action?: string; display_name?: string }>;
     };
-    const main = parsed.response || parsed.text || parsed.result || parsed.message || '';
-    if (main) return main;
-    if (parsed.denied_actions?.length) {
-      const names = parsed.denied_actions.map((d) => d.display_name || d.action).filter(Boolean).join(', ');
-      return `Хүсэлт гүйцэтгэхэд зөвшөөрөл хүрэлцсэнгүй (denied: ${names}).`;
-    }
-    return trimmed;
+    const text = parsed.response || parsed.text || parsed.result || parsed.message || '';
+    const deniedActions = (parsed.denied_actions ?? [])
+      .map((d) => d.display_name || d.action || '')
+      .filter(Boolean);
+    return { text, deniedActions };
   } catch {
-    return trimmed;
+    return { text: trimmed, deniedActions: [] };
   }
+}
+
+function executeAgyForMessage(params: {
+  assistantMsgId: string;
+  prompt: string;
+  fileKeyHint: string;
+  binary: string;
+  skipPermissions: boolean;
+  createdBy?: string;
+}) {
+  const beforeFiles = new Set(existsSync(FIGMA_LIBRARY_DIR) ? readdirSync(FIGMA_LIBRARY_DIR) : []);
+
+  const systemContext = [
+    `You are running inside the Eplug Admin automation runner on the server.`,
+    params.fileKeyHint ? `Active Figma File Key: ${params.fileKeyHint}` : '',
+    `If you export or save any poster/image from Figma, save the PNG/JPG directly into: ${FIGMA_LIBRARY_DIR}`,
+    `User command: ${params.prompt}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const args = ['-p', systemContext, '--output-format', 'json'];
+  if (params.skipPermissions) args.push('--dangerously-skip-permissions');
+
+  const child = spawn(params.binary, args, {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => {
+    stdout += String(d);
+  });
+  child.stderr.on('data', (d) => {
+    stderr += String(d);
+  });
+
+  child.on('error', async (err) => {
+    logger.warn({ err: err.message }, 'Antigravity CLI spawn failed');
+    await AntigravityMessage.findByIdAndUpdate(params.assistantMsgId, {
+      $set: {
+        status: 'ERROR',
+        content:
+          `Сервер дээр "${params.binary}" CLI олдсонгүй эсвэл ажиллаж чадсангүй (${err.message}).\n` +
+          `Ubuntu сервер дээр: curl -fsSL https://antigravity.google/cli/install.sh | bash суулгаад "agy" нэвтэрнэ үү.`,
+      },
+    }).catch(() => undefined);
+  });
+
+  child.on('close', async (code) => {
+    try {
+      const afterFiles = existsSync(FIGMA_LIBRARY_DIR) ? readdirSync(FIGMA_LIBRARY_DIR) : [];
+      const addedFiles = afterFiles.filter(
+        (f) => !beforeFiles.has(f) && /\.(png|jpe?g|webp|gif)$/i.test(f),
+      );
+      const createdAssetIds: string[] = [];
+      for (const f of addedFiles) {
+        const asset = await FigmaLibraryAsset.create({
+          title: path.parse(f).name,
+          figmaFileKey: params.fileKeyHint || undefined,
+          filename: f,
+          imageUrl: `${env.PUBLIC_BASE_URL}/api/antigravity/media/${encodeURIComponent(f)}`,
+          source: 'AGY_GENERATED',
+          createdBy: params.createdBy,
+        });
+        createdAssetIds.push(String(asset._id));
+      }
+
+      const envOut = parseAgyEnvelope(stdout);
+      if (code === 0) {
+        if (!envOut.text && envOut.deniedActions.length > 0 && !params.skipPermissions) {
+          await AntigravityMessage.findByIdAndUpdate(params.assistantMsgId, {
+            $set: {
+              status: 'AWAITING_APPROVAL',
+              deniedActions: envOut.deniedActions,
+              content: `Дараах үйлдлийг ажиллуулах зөвшөөрөл шаардлагатай: ${envOut.deniedActions.join(', ')}`,
+            },
+          });
+          return;
+        }
+        await AntigravityMessage.findByIdAndUpdate(params.assistantMsgId, {
+          $set: {
+            status: 'DONE',
+            deniedActions: [],
+            content: envOut.text || 'Амжилттай гүйцэтгэлээ.',
+            assetIds: createdAssetIds,
+          },
+        });
+      } else {
+        const errEnv = parseAgyEnvelope(stderr);
+        await AntigravityMessage.findByIdAndUpdate(params.assistantMsgId, {
+          $set: {
+            status: 'ERROR',
+            content:
+              errEnv.text ||
+              envOut.text ||
+              `Antigravity CLI алдаатай дууслаа (exit code ${code ?? 'unknown'}).`,
+          },
+        });
+      }
+    } catch (err) {
+      logger.error({ err }, 'Failed to finalize Antigravity chat message');
+    }
+  });
 }
 
 export async function startAntigravityChat(params: {
@@ -210,86 +314,60 @@ export async function startAntigravityChat(params: {
     role: 'assistant',
     content: 'Antigravity ажиллаж байна...',
     status: 'PENDING',
+    originalPrompt: params.message.trim(),
     createdBy: params.createdBy,
   });
 
-  const fileKeyHint = normalizeFigmaFileKey(params.figmaFileKey || cfg.figmaFileKey || '');
-  const beforeFiles = new Set(existsSync(FIGMA_LIBRARY_DIR) ? readdirSync(FIGMA_LIBRARY_DIR) : []);
-
-  const systemContext = [
-    `You are running inside the Eplug Admin automation runner on the server.`,
-    fileKeyHint ? `Active Figma File Key: ${fileKeyHint}` : '',
-    `If you export or save any poster/image from Figma, save the PNG/JPG directly into: ${FIGMA_LIBRARY_DIR}`,
-    `User command: ${params.message.trim()}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const binary = resolveAgyBinary(cfg.agyBinaryPath);
-  const child = spawn(binary, ['-p', systemContext, '--output-format', 'json', '--mode', 'auto'], {
-    cwd: process.cwd(),
-    env: process.env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (d) => {
-    stdout += String(d);
-  });
-  child.stderr.on('data', (d) => {
-    stderr += String(d);
-  });
-
-  child.on('error', async (err) => {
-    logger.warn({ err: err.message }, 'Antigravity CLI spawn failed');
-    assistantMsg.status = 'ERROR';
-    assistantMsg.content =
-      `Сервер дээр "${binary}" CLI олдсонгүй эсвэл ажиллаж чадсангүй (${err.message}).\n` +
-      `Ubuntu сервер дээр: curl -fsSL https://antigravity.google/cli/install.sh | bash суулгаад "agy" нэвтэрнэ үү.`;
-    await assistantMsg.save().catch(() => undefined);
-  });
-
-  child.on('close', async (code) => {
-    try {
-      const afterFiles = existsSync(FIGMA_LIBRARY_DIR) ? readdirSync(FIGMA_LIBRARY_DIR) : [];
-      const addedFiles = afterFiles.filter(
-        (f) => !beforeFiles.has(f) && /\.(png|jpe?g|webp|gif)$/i.test(f),
-      );
-      const createdAssetIds: string[] = [];
-      for (const f of addedFiles) {
-        const asset = await FigmaLibraryAsset.create({
-          title: path.parse(f).name,
-          figmaFileKey: fileKeyHint || undefined,
-          filename: f,
-          imageUrl: `${env.PUBLIC_BASE_URL}/api/antigravity/media/${encodeURIComponent(f)}`,
-          source: 'AGY_GENERATED',
-          createdBy: params.createdBy,
-        });
-        createdAssetIds.push(String(asset._id));
-      }
-
-      if (code === 0) {
-        assistantMsg.status = 'DONE';
-        assistantMsg.content = extractAgyOutput(stdout) || 'Амжилттай гүйцэтгэлээ.';
-        assistantMsg.assetIds = createdAssetIds;
-      } else {
-        assistantMsg.status = 'ERROR';
-        assistantMsg.content =
-          extractAgyOutput(stderr) ||
-          extractAgyOutput(stdout) ||
-          `Antigravity CLI алдаатай дууслаа (exit code ${code ?? 'unknown'}).`;
-      }
-      await assistantMsg.save();
-    } catch (err) {
-      logger.error({ err }, 'Failed to finalize Antigravity chat message');
-    }
+  executeAgyForMessage({
+    assistantMsgId: String(assistantMsg._id),
+    prompt: params.message.trim(),
+    fileKeyHint: normalizeFigmaFileKey(params.figmaFileKey || cfg.figmaFileKey || ''),
+    binary: resolveAgyBinary(cfg.agyBinaryPath),
+    skipPermissions: !cfg.requireApproval,
+    createdBy: params.createdBy,
   });
 
   return {
     userMessage: userMsg.toJSON(),
     assistantMessage: assistantMsg.toJSON(),
   };
+}
+
+export async function decideAntigravityApproval(params: {
+  messageId: string;
+  approve: boolean;
+  createdBy?: string;
+}) {
+  const msg = await AntigravityMessage.findById(params.messageId);
+  if (!msg) throw notFound('Message not found');
+  if (msg.status !== 'AWAITING_APPROVAL') {
+    throw badRequest('Энэ мессеж зөвшөөрөл хүлээх төлөвт биш байна.');
+  }
+
+  if (!params.approve) {
+    msg.status = 'DONE';
+    msg.deniedActions = [];
+    msg.content = 'Хэрэглэгч үйлдлийг татгалзлаа.';
+    await msg.save();
+    return msg.toJSON();
+  }
+
+  const cfg = await ensureAntigravityConfig();
+  msg.status = 'PENDING';
+  msg.deniedActions = [];
+  msg.content = 'Зөвшөөрөгдлөө. Antigravity ажиллаж байна...';
+  await msg.save();
+
+  executeAgyForMessage({
+    assistantMsgId: String(msg._id),
+    prompt: msg.originalPrompt || msg.content,
+    fileKeyHint: normalizeFigmaFileKey(cfg.figmaFileKey || ''),
+    binary: resolveAgyBinary(cfg.agyBinaryPath),
+    skipPermissions: true,
+    createdBy: params.createdBy,
+  });
+
+  return msg.toJSON();
 }
 
 export async function createFacebookPostFromLibraryAsset(params: {

@@ -7,6 +7,7 @@ const antigravityConfigSchema = new Schema(
     figmaFileKey: { type: String, trim: true, default: '' },
     figmaMcpUrl: { type: String, trim: true, default: 'https://mcp.figma.com/mcp' },
     autoConnectMcp: { type: Boolean, default: true },
+    requireApproval: { type: Boolean, default: true },
     mcpConnected: { type: Boolean, default: false },
     lastCheckedAt: { type: Date },
     lastStatusNote: { type: String, default: '' },
@@ -28,7 +29,9 @@ const antigravityMessageSchema = new Schema(
   {
     role: { type: String, enum: ['user', 'assistant', 'system'], required: true },
     content: { type: String, required: true },
-    status: { type: String, enum: ['PENDING', 'DONE', 'ERROR'], default: 'DONE' },
+    status: { type: String, enum: ['PENDING', 'AWAITING_APPROVAL', 'DONE', 'ERROR'], default: 'DONE' },
+    deniedActions: { type: [String], default: [] },
+    originalPrompt: { type: String },
     assetIds: { type: [String], default: [] },
     createdBy: { type: String },
   },
