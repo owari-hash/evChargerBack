@@ -164,8 +164,20 @@ function extractAgyOutput(rawStdout: string): string {
   const trimmed = rawStdout.trim();
   if (!trimmed) return '';
   try {
-    const parsed = JSON.parse(trimmed) as { response?: string; text?: string; result?: string; message?: string };
-    return parsed.response || parsed.text || parsed.result || parsed.message || trimmed;
+    const parsed = JSON.parse(trimmed) as {
+      response?: string;
+      text?: string;
+      result?: string;
+      message?: string;
+      denied_actions?: Array<{ action?: string; display_name?: string }>;
+    };
+    const main = parsed.response || parsed.text || parsed.result || parsed.message || '';
+    if (main) return main;
+    if (parsed.denied_actions?.length) {
+      const names = parsed.denied_actions.map((d) => d.display_name || d.action).filter(Boolean).join(', ');
+      return `Хүсэлт гүйцэтгэхэд зөвшөөрөл хүрэлцсэнгүй (denied: ${names}).`;
+    }
+    return trimmed;
   } catch {
     return trimmed;
   }
@@ -214,7 +226,7 @@ export async function startAntigravityChat(params: {
     .join('\n');
 
   const binary = resolveAgyBinary(cfg.agyBinaryPath);
-  const child = spawn(binary, ['-p', systemContext, '--output-format', 'json'], {
+  const child = spawn(binary, ['-p', systemContext, '--output-format', 'json', '--mode', 'auto'], {
     cwd: process.cwd(),
     env: process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
