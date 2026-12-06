@@ -21,6 +21,31 @@ const execFileAsync = promisify(execFile);
 export const FIGMA_LIBRARY_DIR = path.join(UPLOADS_ROOT, 'figma-library');
 const FACEBOOK_UPLOADS_DIR = path.join(UPLOADS_ROOT, 'facebook');
 
+export function normalizeFigmaFileKey(input: string): string {
+  const trimmed = input.trim();
+  const match = trimmed.match(/figma\.com\/(?:design|file|board|slides)\/([0-9a-zA-Z]{10,128})/);
+  return match?.[1] ?? trimmed;
+}
+
+function resolveAgyBinary(configured?: string): string {
+  const custom = (configured || '').trim();
+  if (custom && custom !== 'agy' && existsSync(custom)) {
+    return custom;
+  }
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, '.local', 'bin', 'agy'),
+    path.join(home, '.antigravity', 'bin', 'agy'),
+    path.join(home, 'bin', 'agy'),
+    '/usr/local/bin/agy',
+    '/usr/bin/agy',
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return custom || 'agy';
+}
+
 function ensureDirs() {
   if (!existsSync(FIGMA_LIBRARY_DIR)) mkdirSync(FIGMA_LIBRARY_DIR, { recursive: true });
   if (!existsSync(FACEBOOK_UPLOADS_DIR)) mkdirSync(FACEBOOK_UPLOADS_DIR, { recursive: true });
@@ -100,7 +125,7 @@ export async function connectFigmaMcp(mcpUrl?: string): Promise<{
 
 export async function getAntigravityServerStatus() {
   const cfg = await ensureAntigravityConfig();
-  const binary = cfg.agyBinaryPath || 'agy';
+  const binary = resolveAgyBinary(cfg.agyBinaryPath);
 
   let agyInstalled = false;
   let agyVersion = '';
@@ -176,7 +201,7 @@ export async function startAntigravityChat(params: {
     createdBy: params.createdBy,
   });
 
-  const fileKeyHint = (params.figmaFileKey || cfg.figmaFileKey || '').trim();
+  const fileKeyHint = normalizeFigmaFileKey(params.figmaFileKey || cfg.figmaFileKey || '');
   const beforeFiles = new Set(existsSync(FIGMA_LIBRARY_DIR) ? readdirSync(FIGMA_LIBRARY_DIR) : []);
 
   const systemContext = [
@@ -188,7 +213,7 @@ export async function startAntigravityChat(params: {
     .filter(Boolean)
     .join('\n');
 
-  const binary = cfg.agyBinaryPath || 'agy';
+  const binary = resolveAgyBinary(cfg.agyBinaryPath);
   const child = spawn(binary, ['-p', systemContext, '--output-format', 'json'], {
     cwd: process.cwd(),
     env: process.env,

@@ -16,6 +16,7 @@ import {
   ensureAntigravityConfig,
   FIGMA_LIBRARY_DIR,
   getAntigravityServerStatus,
+  normalizeFigmaFileKey,
   startAntigravityChat,
 } from '../../services/antigravity.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
@@ -62,6 +63,9 @@ antigravityRouter.put(
   asyncHandler(async (req, res) => {
     await ensureAntigravityConfig();
     const body = req.body as z.infer<typeof updateConfigSchema>;
+    if (body.figmaFileKey !== undefined) {
+      body.figmaFileKey = normalizeFigmaFileKey(body.figmaFileKey);
+    }
     const updated = await AntigravityConfig.findByIdAndUpdate(
       'default',
       { $set: body },
