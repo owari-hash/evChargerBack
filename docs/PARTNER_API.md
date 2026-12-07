@@ -171,6 +171,7 @@ Eplug цэнэглэх станцын нэгдсэн системтэй холб
       "connectors": [
         {
           "connectorId": 1,
+          "code": "CXQ57S",
           "type": "CCS2",
           "powerKw": 60,
           "status": "Available",
@@ -204,6 +205,58 @@ Eplug цэнэглэх станцын нэгдсэн системтэй холб
 - **Method & Endpoint**: `GET /stations/:cpId`
 - **Жишээ**: `GET /stations/META`
 - **Хариу (200 OK)**: Нэг станцын объект (дээрх бүтэцтэй адил).
+
+---
+
+### 4.3.1. QR наалтын кодоор станц, хошуу олох (Resolve sticker code)
+Eplug-ийн цэнэглэгч бүрийн хошуун дээр `https://eplug.mn/c/<код>` гэсэн QR наалт байдаг. Танай апп өөрийн скан хийгчээр энэ QR-г уншаад, URL-ийн сүүлийн хэсэг болох 6 тэмдэгттэй кодыг энэ endpoint-д дамжуулж станц, хошууг тодорхойлно. Дараа нь буцаж ирсэн `cpId`, `connectorId`-г ашиглан **4.4 Remote Start**-аар цэнэглэлт эхлүүлж, төлбөрөө өөрийн платформ дээр авна.
+
+- **Method & Endpoint**: `GET /connectors/:code`
+- **Эрх**: `stations:read`
+- **Жишээ**: `GET /connectors/CXQ57S` (жижиг үсэг, зай, зураас тооцохгүй)
+- **Хариу (200 OK)**:
+```json
+{
+  "code": "CXQ57S",
+  "cpId": "META",
+  "connectorId": 1,
+  "station": {
+    "id": "671234567890abcdef123456",
+    "cpId": "META",
+    "name": "МЕТА ЦЕНТР",
+    "address": "Улаанбаатар",
+    "latitude": 47.9102,
+    "longitude": 106.8854,
+    "parkId": "PRK-META",
+    "parkName": "МЕТА ЦЕНТР",
+    "isOnline": true
+  },
+  "connector": {
+    "connectorId": 1,
+    "code": "CXQ57S",
+    "type": "CCS2",
+    "currentType": "DC",
+    "powerKw": 60,
+    "status": "Available",
+    "errorCode": "NoError",
+    "tariff_id": "TRF-META",
+    "price_now": 850
+  },
+  "tariffPerKwh": 850,
+  "tariff": { "...": "4.2-тэй ижил" }
+}
+```
+- **404**: Код олдоогүй, эсвэл тухайн станц танай мерчантад зөвшөөрөгдөөгүй (аль аль нь ижил хариу өгнө).
+
+> Зөвлөмж: `GET /stations` хариуны холбогч бүрт `code` талбар бий. Станцын жагсаалтыг урьдчилан хадгалж, кодыг өөрийн талд шууд тааруулж болно.
+
+**Скан хийх урсгал:**
+```
+[Хэрэглэгч] ── QR скан ──► [Танай апп]   https://eplug.mn/c/CXQ57S → "CXQ57S"
+[Танай апп] ── GET /connectors/CXQ57S ──► [Eplug]  → { cpId: "META", connectorId: 1, price_now }
+[Танай апп] ── төлбөр / баталгаажуулалт (танай платформ дээр)
+[Танай апп] ── POST /sessions/start { cpId, connectorId, client_ref } ──► [Eplug]
+```
 
 ---
 

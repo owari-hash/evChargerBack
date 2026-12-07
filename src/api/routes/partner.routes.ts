@@ -42,6 +42,12 @@ import {
 } from '../../services/partnerTariff.service';
 import { buildPartnerSessionPayload, emitPartnerWebhook } from '../../services/partnerWebhook.service';
 import {
+  canMerchantAccessStation,
+  connectorCodeMap,
+  toConnectorLookup,
+} from '../../services/partnerConnectorCode';
+import { normalizeConnectorCode } from '../../lib/connectorCode';
+import {
   registerPendingPartnerStart,
   waitForPartnerStartTransaction,
 } from '../../services/transaction.service';
@@ -97,6 +103,9 @@ function buildEffectiveStationView(params: {
 }) {
   const { st, nativeConnectors, park, ocpiLoc, ocpiTariffs, now } = params;
   const nativeOnline = connectionManager.isOnline(st.cpId);
+  // Sticker codes live on the native Connector rows, keyed by connectorId —
+  // the same numbering the charger.mn view uses (EVSE n ↔ connector n).
+  const codeByConnectorId = connectorCodeMap(nativeConnectors);
 
   if (!nativeOnline && ocpiLoc) {
     const partnerSt = toPartnerStation(ocpiLoc as RawLocation, new Map());
@@ -129,6 +138,7 @@ function buildEffectiveStationView(params: {
       isOnline,
       connectors: partnerSt.connectors.map((c) => ({
         connectorId: c.connectorId,
+        code: codeByConnectorId.get(c.connectorId) ?? null,
         type: c.type ?? 'GBT',
         currentType: inferCurrentType(c.type),
         powerKw: c.powerKw,
@@ -158,6 +168,7 @@ function buildEffectiveStationView(params: {
     isOnline: nativeOnline,
     connectors: nativeConnectors.map((c) => ({
       connectorId: c.connectorId,
+      code: codeByConnectorId.get(c.connectorId) ?? null,
       type: c.connectorType,
       currentType: inferCurrentType(c.connectorType),
       powerKw: c.powerKw,
@@ -419,6 +430,53 @@ partnerRouter.get(
     });
     const { tariffSource: _ts, ...publicView } = view;
     res.json(publicView);
+  }),
+);
+
+/**
+ * GET /partner/connectors/:code
+ *
+ * Resolves the code on an Eplug QR sticker (`https://eplug.mn/c/K7M4Q2`) to the
+ * station and gun it is stuck on, so a partner app can scan Eplug stickers with
+ * its own scanner and start the session through `POST /sessions/start`.
+ * Takes the 6-character code (the last path segment of the sticker URL); case,
+ * spaces and hyphens are forgiven. A station the merchant may not use answers exactly like an unknown
+ * code, so the endpoint does not reveal which stations exist.
+ */
+partnerRouter.get(
+  '/connectors/:code',
+  requirePartnerAuth,
+  requirePartnerScope('stations:read'),
+  asyncHandler(async (req, res) => {
+    const m = req.partnerMerchant!;
+    const notFoundMsg = 'Энэ код олдсонгүй эсвэл хандах эрхгүй байна';
+
+    const code = normalizeConnectorCode(String(req.params.code ?? '').slice(0, 16));
+    if (!code) throw notFound(notFoundMsg);
+
+    const connector = await Connector.findOne({ code }).lean();
+    if (!connector) throw notFound(notFoundMsg);
+
+    const st = await ChargePoint.findById(connector.chargePointId).lean();
+    if (!st || !canMerchantAccessStation(m.allowedStations, st)) throw notFound(notFoundMsg);
+
+    const [connectors, park, ocpiLookup] = await Promise.all([
+      Connector.find({ chargePointId: st._id }).lean(),
+      st.parkId ? Park.findById(st.parkId).lean() : null,
+      loadMappedOcpiLookup([st.cpId]),
+    ]);
+    const view = buildEffectiveStationView({
+      st,
+      nativeConnectors: connectors,
+      park,
+      ocpiLoc: ocpiLookup.ocpiByCpId.get(st.cpId),
+      ocpiTariffs: ocpiLookup.ocpiTariffs,
+      now: new Date(),
+    });
+
+    const lookup = toConnectorLookup(view, connector.connectorId, code);
+    if (!lookup) throw notFound(notFoundMsg);
+    res.json(lookup);
   }),
 );
 

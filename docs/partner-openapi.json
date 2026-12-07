@@ -109,6 +109,12 @@
         "type": "object",
         "properties": {
           "connectorId": { "type": "integer", "example": 1 },
+          "code": {
+            "type": "string",
+            "nullable": true,
+            "description": "Code on this gun's QR sticker (https://eplug.mn/c/<code>). Resolve it with GET /connectors/{code}.",
+            "example": "CXQ57S"
+          },
           "type": { "type": "string", "example": "CCS2" },
           "currentType": { "type": "string", "enum": ["AC", "DC"], "example": "DC" },
           "powerKw": { "type": "number", "example": 60 },
@@ -351,6 +357,51 @@
             }
           },
           "404": { "description": "Station not found" }
+        }
+      }
+    },
+    "/connectors/{code}": {
+      "get": {
+        "summary": "Resolve an Eplug QR sticker code to its station and gun",
+        "description": "Eplug stickers encode https://eplug.mn/c/<code>. Pass the 6-character code (the last path segment); case, spaces and hyphens are ignored. Use the returned cpId and connectorId with POST /sessions/start. Requires the stations:read scope. A station outside the merchant's allowed stations answers 404, the same as an unknown code.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "code", "in": "path", "required": true, "schema": { "type": "string", "example": "CXQ57S" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "The station and gun behind the sticker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": { "type": "string", "example": "CXQ57S" },
+                    "cpId": { "type": "string", "example": "META" },
+                    "connectorId": { "type": "integer", "example": 1 },
+                    "station": {
+                      "type": "object",
+                      "properties": {
+                        "id": { "type": "string" },
+                        "cpId": { "type": "string", "example": "META" },
+                        "name": { "type": "string", "example": "МЕТА ЦЕНТР" },
+                        "address": { "type": "string" },
+                        "latitude": { "type": "number", "nullable": true },
+                        "longitude": { "type": "number", "nullable": true },
+                        "parkId": { "type": "string" },
+                        "parkName": { "type": "string" },
+                        "isOnline": { "type": "boolean" }
+                      }
+                    },
+                    "connector": { "$ref": "#/components/schemas/Connector" },
+                    "tariffPerKwh": { "type": "number", "nullable": true, "example": 850 },
+                    "tariff": { "type": "object", "nullable": true }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "description": "Unknown code, or a station this merchant may not use" }
         }
       }
     },
