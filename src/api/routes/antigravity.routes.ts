@@ -1,5 +1,7 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
@@ -39,6 +41,31 @@ antigravityRouter.get('/media/:filename', (req, res) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(filePath);
+});
+
+// Public media endpoint so rendered Reel MP4s are playable via /api/antigravity/reel/media/:filename
+const REEL_MAKER_URL = (process.env.REEL_MAKER_URL || 'http://127.0.0.1:9001').replace(/\/+$/, '');
+
+antigravityRouter.get('/reel/media/:filename', async (req, res) => {
+  const safeName = path.basename(String(req.params.filename || ''));
+  if (!safeName || !safeName.endsWith('.mp4')) {
+    res.status(404).end();
+    return;
+  }
+  try {
+    const upstream = await fetch(`${REEL_MAKER_URL}/api/reels/file/${encodeURIComponent(safeName)}`);
+    if (!upstream.ok || !upstream.body) {
+      res.status(upstream.status || 404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    const len = upstream.headers.get('content-length');
+    if (len) res.setHeader('Content-Length', len);
+    Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
+  } catch {
+    res.status(502).end();
+  }
 });
 
 antigravityRouter.use(requireAuth, requireOperator);
@@ -228,5 +255,107 @@ antigravityRouter.delete(
     const deleted = await FigmaLibraryAsset.findByIdAndDelete(req.params.id);
     if (!deleted) throw notFound('Figma library asset not found');
     res.json({ ok: true });
+  }),
+);
+
+// --- Reel Maker (port 9001) ---
+function checkReelMcpConfigured(): boolean {
+  const p = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp_config.json');
+  if (!existsSync(p)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as { mcpServers?: Record<string, unknown> };
+    return Boolean(parsed?.mcpServers?.['reel-maker']);
+  } catch {
+    return false;
+  }
+}
+
+antigravityRouter.get(
+  '/reel/status',
+  asyncHandler(async (_req, res) => {
+    const mcpConfigured = checkReelMcpConfigured();
+    try {
+      const [healthRes, listRes] = await Promise.all([
+        fetch(`${REEL_MAKER_URL}/health`, { signal: AbortSignal.timeout(3000) }),
+        fetch(`${REEL_MAKER_URL}/api/reels`, { signal: AbortSignal.timeout(3000) }),
+      ]);
+      const health = healthRes.ok ? ((await healthRes.json()) as { ok?: boolean; port?: number }) : null;
+      const list = listRes.ok
+        ? ((await listRes.json()) as { compositions?: string[]; renderedFiles?: unknown[] })
+        : null;
+      res.json({
+        online: Boolean(health?.ok),
+        port: health?.port || 9001,
+        mcpConfigured,
+        compositions: list?.compositions || [],
+        renderedFiles: list?.renderedFiles || [],
+      });
+    } catch {
+      res.json({
+        online: false,
+        port: 9001,
+        mcpConfigured,
+        compositions: [],
+        renderedFiles: [],
+      });
+    }
+  }),
+);
+
+antigravityRouter.post(
+  '/reel/connect',
+  asyncHandler(async (_req, res) => {
+    const p = path.join(os.homedir(), '.gemini', 'antigravity', 'mcp_config.json');
+    const dir = path.dirname(p);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    let parsed: Record<string, unknown> = {};
+    if (existsSync(p)) {
+      try {
+        parsed = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
+      } catch {
+        parsed = {};
+      }
+    }
+    const mcpServers =
+      parsed.mcpServers && typeof parsed.mcpServers === 'object'
+        ? (parsed.mcpServers as Record<string, unknown>)
+        : {};
+    mcpServers['reel-maker'] = { serverUrl: `${REEL_MAKER_URL}/mcp` };
+    parsed.mcpServers = mcpServers;
+    writeFileSync(p, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+    res.json({ connected: true, serverUrl: `${REEL_MAKER_URL}/mcp` });
+  }),
+);
+
+antigravityRouter.post(
+  '/reel/sfx',
+  asyncHandler(async (_req, res) => {
+    const upstream = await fetch(`${REEL_MAKER_URL}/api/reels/sfx`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(60000),
+    });
+    const data = await upstream.json();
+    res.status(upstream.status).json(data);
+  }),
+);
+
+const renderReelSchema = z.object({
+  compositionId: z.string().trim().min(1).max(100).default('EplugReel'),
+  outputFile: z.string().trim().min(1).max(120).default('eplug-reel.mp4'),
+});
+
+antigravityRouter.post(
+  '/reel/render',
+  validate(renderReelSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof renderReelSchema>;
+    const upstream = await fetch(`${REEL_MAKER_URL}/api/reels/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(180000),
+    });
+    const data = await upstream.json();
+    res.status(upstream.status).json(data);
   }),
 );
