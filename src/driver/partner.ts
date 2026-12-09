@@ -19,6 +19,7 @@ import {
   type ChargingSession,
   type ConnectorStatus,
   type ConnectorType,
+  type EBarimtData,
   type Station,
   type StationAvailability,
   type StationConnector,
@@ -284,6 +285,7 @@ interface RawOcpiSession {
   socPercent?: number;
   totalCost?: { excl_vat?: number; incl_vat?: number };
   cdrToken?: { uid?: string };
+  ebarimt?: EBarimtData;
   createdAt?: Date;
 }
 
@@ -341,6 +343,7 @@ function toDriverSession(
     // Under 0.01 kWh charger.mn closes the session as INVALID and bills nothing.
     plugError: s.status === 'INVALID' || undefined,
     stopReason: s.status === 'INVALID' ? 'EVDisconnected' : undefined,
+    ebarimt: s.ebarimt,
   };
 }
 

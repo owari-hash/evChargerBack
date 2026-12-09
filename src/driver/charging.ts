@@ -23,7 +23,7 @@ import { OcpiLocation } from '../models/OcpiLocation';
 import { Transaction } from '../models/Transaction';
 import { connectionManager } from '../ocpp/manager';
 import { CHARGER_MN_CODE } from '../services/ocpi.service';
-import { issueEBarimtForTransaction } from '../services/ebarimt.service';
+import { issueEBarimtForPartnerSession, issueEBarimtForTransaction } from '../services/ebarimt.service';
 import { estimateMinutesToFull } from './charge-estimate';
 import {
   getPartnerSession,
@@ -1079,6 +1079,12 @@ export async function requestEBarimt(
   transactionId: number,
   options: { type?: 'B2C_RECEIPT' | 'B2B_RECEIPT'; customerTin?: string; customerNo?: string },
 ): Promise<ChargingSession> {
+  if (isPartnerTxId(transactionId)) {
+    await issueEBarimtForPartnerSession(transactionId, options);
+    const session = await getPartnerSession(transactionId);
+    if (!session) throw notFound('Тухайн цэнэглэлтийг олсонгүй');
+    return session;
+  }
   const tx = await issueEBarimtForTransaction(transactionId, options);
   return toSession(tx.toObject() as unknown as RawTransaction);
 }

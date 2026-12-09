@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { Transaction, type TransactionDoc } from '../models/Transaction';
+import { OcpiSession, type OcpiSessionDoc } from '../models/OcpiSession';
 import { Payment, type PaymentDoc } from '../models/Payment';
 import { EbarimtMerchant, ensureDefaultEbarimtMerchant } from '../models/EbarimtMerchant';
 import { ebarimtLogger } from '../lib/logger';
@@ -370,28 +371,44 @@ function receiptLines(tx: TransactionDoc, total: number, isVatPayer: boolean = t
   ];
 }
 
-export async function issueEBarimtForTransaction(
-  transactionId: number,
-  options: IssueEBarimtOptions = {},
-): Promise<TransactionDoc> {
-  const tx = await Transaction.findById(transactionId);
-  if (!tx) throw notFound(`Transaction #${transactionId} not found`);
-  if (tx.status === 'Refunded') {
-    throw badRequest('Буцаалт хийгдсэн цэнэглэлтэд е-баримт олгохгүй');
-  }
-  if (tx.status !== 'Completed' || !(tx.cost && tx.cost > 0)) {
-    throw badRequest('Төлбөртэй, дууссан цэнэглэлтэд л е-баримт олгоно');
-  }
+/**
+ * Shared PosAPI receipt issuance for both native OCPP transactions and OCPI partner sessions.
+ */
+async function issuePosReceipt(params: {
+  refLabel: string;
+  existing: any;
+  idTag?: string;
+  finalAmount: number;
+  lines: ReceiptLine[];
+  activeMerchant: any;
+  isVatPayer: boolean;
+  options: IssueEBarimtOptions;
+  onSuccess: (ebarimtData: Record<string, any>) => Promise<void>;
+  onEasyRegister: (easyRegister: any) => Promise<void>;
+  onFailure: (ebarimtFail: Record<string, any>) => Promise<void>;
+}): Promise<Record<string, any> | null> {
+  const {
+    refLabel,
+    existing,
+    idTag,
+    finalAmount,
+    lines,
+    activeMerchant,
+    isVatPayer,
+    options,
+    onSuccess,
+    onEasyRegister,
+    onFailure,
+  } = params;
 
   // One receipt per sale. Once issued, a tax receipt is permanent and cannot be
-  // switched or regenerated. If already issued with the same options, return it safely.
-  const existing = tx.ebarimt;
+  // switched or regenerated. If already issued with the same options, return null to keep existing.
   if (existing?.status === 'SUCCESS' && !isLocalOnlyReceipt(existing) && (existing.receiptId || existing.lottery)) {
     const wantB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin);
     const sameReceipt =
       (existing.type === 'B2B_RECEIPT') === wantB2B &&
       (!wantB2B || existing.customerTin === options.customerTin);
-    if (sameReceipt) return tx;
+    if (sameReceipt) return null;
     throw badRequest('Энэ гүйлгээнд И-Баримт аль хэдийн олгогдсон тул өөрчлөх боломжгүй.');
   }
 
@@ -405,12 +422,7 @@ export async function issueEBarimtForTransaction(
     }
   }
 
-  const activeMerchant = await getActiveEbarimtMerchant(tx);
   const merchantTin = activeMerchant.merchantTin;
-  const isVatPayer = await resolveMerchantVatPayer(activeMerchant);
-
-  const finalAmount = tx.cost;
-  const lines = receiptLines(tx, finalAmount, isVatPayer);
   const totalVAT = isVatPayer ? Math.round(lines.reduce((sum, l) => sum + l.vat, 0) * 100) / 100 : 0;
   const districtCode = resolveDistrictCode(activeMerchant);
   const isTest = activeMerchant?.envMode === 'TEST';
@@ -424,8 +436,8 @@ export async function issueEBarimtForTransaction(
     if (!/^\d{8,9}$/.test(resolvedCustomerNo) || BOGUS_EBARIMT_CODES.has(resolvedCustomerNo)) {
       throw badRequest('Хүчингүй И-Баримтын код байна. Өөрийн Ebarimt систем дэх бодит 8-9 оронтой кодоо оруулна уу.');
     }
-  } else if (!isB2B && tx.idTag) {
-    const driver = await store.findUserByIdTag(tx.idTag).catch(() => null);
+  } else if (!isB2B && idTag) {
+    const driver = await store.findUserByIdTag(idTag).catch(() => null);
     if (driver?.ebarimtCustomerNo && /^\d{8,9}$/.test(driver.ebarimtCustomerNo.trim()) && !BOGUS_EBARIMT_CODES.has(driver.ebarimtCustomerNo.trim())) {
       resolvedCustomerNo = driver.ebarimtCustomerNo.trim();
     } else if (driver?.phone && /^\d{8}$/.test(driver.phone.trim()) && !BOGUS_EBARIMT_CODES.has(driver.phone.trim())) {
@@ -499,41 +511,131 @@ export async function issueEBarimtForTransaction(
       issuedAt: new Date(),
       rawResponse: data,
     };
-    await Transaction.updateOne({ _id: transactionId }, { $set: { ebarimt: ebarimtData } });
-    tx.ebarimt = ebarimtData;
+    await onSuccess(ebarimtData);
     ebarimtLogger.info(
-      { transactionId, receiptId: receiptId || '(none - non-VAT)', lottery, amount: finalAmount, merchantTin },
-      '🧾 [E-BARIMT] Transaction receipt issued',
+      { ref: refLabel, receiptId: receiptId || '(none - non-VAT)', lottery, amount: finalAmount, merchantTin },
+      '🧾 [E-BARIMT] Receipt issued',
     );
 
-    // Call ITC approveQr (api-1787241649037) to register directly into consumer's Ebarimt account
     if (resolvedCustomerNo && ebarimtData.qrData) {
-      void registerToConsumer(resolvedCustomerNo, ebarimtData.qrData, (easyRegister) =>
-        Transaction.updateOne({ _id: transactionId }, { $set: { 'ebarimt.easyRegister': easyRegister } }),
-      );
+      void registerToConsumer(resolvedCustomerNo, ebarimtData.qrData, onEasyRegister);
     }
 
-    return tx;
+    return ebarimtData;
   } catch (err) {
     const message = (err as Error).message;
-    ebarimtLogger.error({ transactionId, err: message }, '❌ [E-BARIMT] Transaction receipt failed');
-    await Transaction.updateOne(
-      { _id: transactionId },
-      {
-        $set: {
-          ebarimt: {
-            type: receiptType,
-            merchantTin,
-            totalAmount: finalAmount,
-            totalVAT,
-            status: 'FAILED',
-            error: message,
-          },
-        },
-      },
-    );
+    ebarimtLogger.error({ ref: refLabel, err: message }, '❌ [E-BARIMT] Receipt failed');
+    await onFailure({
+      type: receiptType,
+      merchantTin,
+      totalAmount: finalAmount,
+      totalVAT,
+      status: 'FAILED',
+      error: message,
+    });
     throw new HttpError(502, 'Е-баримт олгож чадсангүй. Түр хүлээгээд дахин оролдоно уу.');
   }
+}
+
+export async function issueEBarimtForTransaction(
+  transactionId: number,
+  options: IssueEBarimtOptions = {},
+): Promise<TransactionDoc> {
+  const tx = await Transaction.findById(transactionId);
+  if (!tx) throw notFound(`Transaction #${transactionId} not found`);
+  if (tx.status === 'Refunded') {
+    throw badRequest('Буцаалт хийгдсэн цэнэглэлтэд е-баримт олгохгүй');
+  }
+  if (tx.status !== 'Completed' || !(tx.cost && tx.cost > 0)) {
+    throw badRequest('Төлбөртэй, дууссан цэнэглэлтэд л е-баримт олгоно');
+  }
+
+  const activeMerchant = await getActiveEbarimtMerchant(tx);
+  const isVatPayer = await resolveMerchantVatPayer(activeMerchant);
+  const finalAmount = tx.cost;
+  const lines = receiptLines(tx, finalAmount, isVatPayer);
+
+  const issued = await issuePosReceipt({
+    refLabel: `tx#${transactionId}`,
+    existing: tx.ebarimt,
+    idTag: tx.idTag,
+    finalAmount,
+    lines,
+    activeMerchant,
+    isVatPayer,
+    options,
+    onSuccess: async (ebarimtData) => {
+      await Transaction.updateOne({ _id: transactionId }, { $set: { ebarimt: ebarimtData } });
+      tx.ebarimt = ebarimtData as any;
+    },
+    onEasyRegister: async (easyRegister) => {
+      await Transaction.updateOne({ _id: transactionId }, { $set: { 'ebarimt.easyRegister': easyRegister } });
+    },
+    onFailure: async (ebarimtFail) => {
+      await Transaction.updateOne({ _id: transactionId }, { $set: { ebarimt: ebarimtFail } });
+    },
+  });
+
+  if (issued) tx.ebarimt = issued as any;
+  return tx;
+}
+
+/**
+ * Issues an eBarimt tax receipt for a completed OCPI roaming session using the
+ * network's active Eplug merchant (since the driver pays via Eplug's wallet).
+ */
+export async function issueEBarimtForPartnerSession(
+  transactionId: number,
+  options: IssueEBarimtOptions = {},
+): Promise<OcpiSessionDoc> {
+  const ocpi =
+    (await OcpiSession.findOne({ driverTxId: transactionId })) ??
+    (await OcpiSession.findOne({ sessionId: String(-transactionId) }));
+  if (!ocpi) throw notFound(`Partner session #${transactionId} not found`);
+
+  const finalAmount = ocpi.totalCost?.incl_vat != null ? Math.round(ocpi.totalCost.incl_vat) : 0;
+  if (ocpi.status !== 'COMPLETED' || !(finalAmount > 0)) {
+    throw badRequest('Төлбөртэй, дууссан цэнэглэлтэд л е-баримт олгоно');
+  }
+
+  const activeMerchant = await getActiveEbarimtMerchant();
+  const isVatPayer = await resolveMerchantVatPayer(activeMerchant);
+  const kwh = Number(ocpi.kwh ?? 0) || 1;
+  const unitPrice = kwh > 0 ? Math.round(finalAmount / kwh) : finalAmount;
+  const lines: ReceiptLine[] = [
+    {
+      name: 'EV Цэнэглэлтийн үйлчилгээ',
+      unit: 'кВт·ц',
+      qty: kwh,
+      unitPrice,
+      amount: finalAmount,
+      vat: isVatPayer ? calculateVat(finalAmount) : 0,
+    },
+  ];
+
+  const issued = await issuePosReceipt({
+    refLabel: `ocpi#${transactionId}`,
+    existing: ocpi.ebarimt,
+    idTag: (ocpi.cdrToken as { uid?: string } | undefined)?.uid,
+    finalAmount,
+    lines,
+    activeMerchant,
+    isVatPayer,
+    options,
+    onSuccess: async (ebarimtData) => {
+      await OcpiSession.updateOne({ _id: ocpi._id }, { $set: { ebarimt: ebarimtData } });
+      ocpi.ebarimt = ebarimtData;
+    },
+    onEasyRegister: async (easyRegister) => {
+      await OcpiSession.updateOne({ _id: ocpi._id }, { $set: { 'ebarimt.easyRegister': easyRegister } });
+    },
+    onFailure: async (ebarimtFail) => {
+      await OcpiSession.updateOne({ _id: ocpi._id }, { $set: { ebarimt: ebarimtFail } });
+    },
+  });
+
+  if (issued) ocpi.ebarimt = issued;
+  return ocpi;
 }
 
 export async function issueEBarimtForPayment(

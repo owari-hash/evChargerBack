@@ -372,8 +372,6 @@ function transactionIdOf(raw: string | undefined, message: string): number {
   return id;
 }
 
-const PARTNER_UNSUPPORTED = 'Түнш станцын цэнэглэлтэд энэ үйлдэл боломжгүй';
-
 sessionRoutes.post(
   '/:id/stop',
   route(async (req) => {
@@ -437,8 +435,6 @@ sessionRoutes.post(
     if (!user.idTag || user.idTag !== owned.idTag) {
       throw forbidden('Энэ цэнэглэлт өөр бүртгэлд хамаарна');
     }
-
-    if (isPartnerTxId(transactionId)) throw badRequest(PARTNER_UNSUPPORTED);
 
     const parsed = ebarimtSchema.safeParse(req.body ?? {});
     if (!parsed.success) throw badRequest('Тэмдэглэсэн талбаруудаа шалгана уу');

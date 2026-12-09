@@ -40,6 +40,7 @@ const ocpiSessionSchema = new Schema(
     stopKw: { type: Number },
     stoppedRemotely: { type: Boolean, default: false },
     stopReason: { type: String },
+    ebarimt: { type: Schema.Types.Mixed },
     priceAdjusted: {
       by: { type: String },
       real_kwh: { type: Number },
