@@ -39,6 +39,72 @@ const listQuery = paginationSchema.extend({
   clientId: z.string().optional(),
 });
 
+const OCPI_TO_CONNECTOR_STATUS: Record<string, string> = {
+  AVAILABLE: 'Available',
+  PREPARING: 'Preparing',
+  CHARGING: 'Charging',
+  BLOCKED: 'Unavailable',
+  RESERVED: 'Reserved',
+  OUTOFORDER: 'Faulted',
+  INOPERATIVE: 'Unavailable',
+  UNKNOWN: 'Unavailable',
+  PLANNED: 'Unavailable',
+  REMOVED: 'Unavailable',
+};
+
+function overlayOcpiConnectors(
+  cpOnline: boolean,
+  cpLastSeenAt: Date | string | null | undefined,
+  connectors: any[],
+  ocpiLoc?: { locationId?: string; evses?: Array<{ status?: string; last_updated?: string | Date }> } | null,
+) {
+  const evses = (ocpiLoc?.evses ?? []).filter((e) => e?.status !== 'REMOVED');
+  const ocpiOnline = evses.some((e) => e?.status && e.status !== 'UNKNOWN');
+
+  const latestOcpiMs = evses
+    .map((e) => (e.last_updated ? new Date(e.last_updated).getTime() : 0))
+    .filter((ms) => Number.isFinite(ms) && ms > 0);
+  const cpMs = cpLastSeenAt ? new Date(cpLastSeenAt).getTime() : 0;
+  const maxMs = Math.max(Number.isFinite(cpMs) ? cpMs : 0, ...latestOcpiMs, 0);
+  const lastSeenAt = maxMs > 0 ? new Date(maxMs) : cpLastSeenAt ?? null;
+
+  const mappedConnectors = connectors
+    .slice()
+    .sort((a, b) => a.connectorId - b.connectorId)
+    .map((c) => {
+      const base = { ...c, id: String(c._id), qrUrl: c.code ? connectorQrUrl(c.code) : null };
+      if (cpOnline || evses.length === 0) return base;
+      if (c.connectorId === 0) {
+        const statuses = evses.map((e) => OCPI_TO_CONNECTOR_STATUS[e.status ?? 'UNKNOWN'] ?? 'Unavailable');
+        const aggStatus = statuses.includes('Charging')
+          ? 'Charging'
+          : statuses.includes('Available')
+          ? 'Available'
+          : statuses.includes('Preparing')
+          ? 'Preparing'
+          : base.status;
+        return { ...base, status: aggStatus, statusTimestamp: lastSeenAt ?? base.statusTimestamp };
+      }
+      const evse = evses[c.connectorId - 1];
+      if (!evse) return base;
+      const evseStatus = OCPI_TO_CONNECTOR_STATUS[evse.status ?? 'UNKNOWN'] ?? 'Unavailable';
+      return {
+        ...base,
+        status: evseStatus,
+        errorCode: evse.status === 'OUTOFORDER' ? 'OtherError' : 'NoError',
+        availability: evse.status === 'OUTOFORDER' || evse.status === 'INOPERATIVE' ? 'Inoperative' : 'Operative',
+        statusTimestamp: evse.last_updated ?? base.statusTimestamp,
+      };
+    });
+
+  return {
+    isOnline: cpOnline || ocpiOnline,
+    lastSeenAt,
+    ocpiLocationId: ocpiLoc?.locationId,
+    connectors: mappedConnectors,
+  };
+}
+
 chargePointsRouter.get(
   '/',
   validate(listQuery, 'query'),
@@ -102,8 +168,12 @@ chargePointsRouter.get(
 
     const data = items.map((cp) => {
       const ocpiLoc = ocpiByCpId.get(cp.cpId);
-      const ocpiOnline = Boolean(
-        ocpiLoc?.evses?.some((e: { status?: string }) => e?.status && e.status !== 'UNKNOWN'),
+      const cpConnectors = connectors.filter((c) => String(c.chargePointId) === String(cp._id));
+      const overlaid = overlayOcpiConnectors(
+        connectionManager.isOnline(cp.cpId),
+        cp.lastSeenAt,
+        cpConnectors,
+        ocpiLoc,
       );
       return {
         ...cp,
@@ -114,14 +184,10 @@ chargePointsRouter.get(
         linkedClients: (cp.linkedClientIds ?? [])
           .map((id) => clientMap.get(String(id)))
           .filter((c): c is { id: string; name: string; businessRegister?: string } => Boolean(c)),
-        // The registry is keyed by the OCPP identifier the station connects with,
-        // or the linked OCPI roaming location if moved to charger.mn.
-        isOnline: connectionManager.isOnline(cp.cpId) || ocpiOnline,
-        ocpiLocationId: ocpiLoc?.locationId,
-        connectors: connectors
-          .filter((c) => String(c.chargePointId) === String(cp._id))
-          .sort((a, b) => a.connectorId - b.connectorId)
-          .map((c) => ({ ...c, id: String(c._id), qrUrl: c.code ? connectorQrUrl(c.code) : null })),
+        isOnline: overlaid.isOnline,
+        lastSeenAt: overlaid.lastSeenAt,
+        ocpiLocationId: overlaid.ocpiLocationId,
+        connectors: overlaid.connectors,
       };
     });
 
@@ -268,13 +334,23 @@ chargePointsRouter.get(
       }
     }
 
-    const [connectors, activeTransactions, configuration, client, linkedClients] = await Promise.all([
+    const [connectors, activeTransactions, configuration, client, linkedClients, ocpiLoc] = await Promise.all([
       Connector.find({ chargePointId: cp._id }).sort({ connectorId: 1 }).lean(),
       Transaction.find({ chargePointId: cp._id, status: 'Active' }).lean(),
       ConfigurationKey.find({ chargePointId: cp._id }).sort({ key: 1 }).lean(),
       clientSummary(cp.clientId),
       clientSummaries(cp.linkedClientIds),
+      OcpiLocation.findOne({ connectionCode: CHARGER_MN_CODE, mappedCpId: cp.cpId })
+        .select('locationId mappedCpId evses')
+        .lean(),
     ]);
+
+    const overlaid = overlayOcpiConnectors(
+      connectionManager.isOnline(cp.cpId),
+      cp.lastSeenAt,
+      connectors,
+      ocpiLoc,
+    );
 
     res.json({
       ...cp,
@@ -283,14 +359,10 @@ chargePointsRouter.get(
       client,
       linkedClientIds: (cp.linkedClientIds ?? []).map((id: unknown) => String(id)),
       linkedClients,
-      isOnline: connectionManager.isOnline(cp.cpId),
-      // `.lean()` bypasses the toJSON transform that would add `id`, so it is
-      // added here: without it the console cannot address a connector to edit.
-      connectors: connectors.map((c) => ({
-        ...c,
-        id: String(c._id),
-        qrUrl: c.code ? connectorQrUrl(c.code) : null,
-      })),
+      isOnline: overlaid.isOnline,
+      lastSeenAt: overlaid.lastSeenAt,
+      ocpiLocationId: overlaid.ocpiLocationId,
+      connectors: overlaid.connectors,
       activeTransactions,
       configuration,
     });
