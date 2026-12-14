@@ -424,7 +424,8 @@ transactionsRouter.get(
   validate(mvQuery, 'query'),
   asyncHandler(async (req, res) => {
     const q = req.query as unknown as z.infer<typeof mvQuery>;
-    const filter: Record<string, unknown> = { transactionId: Number(req.params.id) };
+    const txId = Number(req.params.id);
+    const filter: Record<string, unknown> = { transactionId: txId };
     if (q.measurand) filter['sampledValue.measurand'] = q.measurand;
 
     const { skip, limit } = paginate(q);
@@ -432,6 +433,93 @@ transactionsRouter.get(
       MeterValue.find(filter).sort({ timestamp: 1 }).skip(skip).limit(limit).lean(),
       MeterValue.countDocuments(filter),
     ]);
+
+    if (total === 0 && txId < 0 && env.OCPI_ENABLED) {
+      const ocpiSession = await OcpiSession.findOne({
+        connectionCode: CHARGER_MN_CODE,
+        $or: [{ driverTxId: txId }, { sessionId: String(-txId) }],
+      }).lean();
+
+      if (ocpiSession) {
+        const points: Array<{ timestamp: Date; powerW?: number; socPercent?: number; energyWh?: number }> = [];
+        const history = (ocpiSession as { telemetryHistory?: typeof points }).telemetryHistory ?? [];
+        if (history.length > 0) {
+          points.push(...history);
+        } else {
+          const periods = (ocpiSession.raw as { charging_periods?: Array<{ start_date_time?: string; dimensions?: Array<{ type?: string; volume?: number }> }> } | undefined)?.charging_periods;
+          if (Array.isArray(periods)) {
+            let cumEnergyWh = 0;
+            for (const p of periods) {
+              const ts = p.start_date_time ? new Date(p.start_date_time) : undefined;
+              if (!ts || Number.isNaN(ts.getTime())) continue;
+              let powerW: number | undefined;
+              let socPercent: number | undefined;
+              for (const d of p.dimensions ?? []) {
+                if (typeof d.volume !== 'number') continue;
+                if (d.type === 'POWER' && d.volume >= 0) powerW = Math.round(d.volume * 1000);
+                else if (d.type === 'STATE_OF_CHARGE') socPercent = Math.max(0, Math.min(100, Math.round(d.volume)));
+                else if (d.type === 'ENERGY' && d.volume >= 0) cumEnergyWh += Math.round(d.volume * 1000);
+              }
+              if (powerW !== undefined || socPercent !== undefined || cumEnergyWh > 0) {
+                points.push({ timestamp: ts, powerW, socPercent, energyWh: cumEnergyWh || undefined });
+              }
+            }
+          }
+          if (points.length === 0 && (ocpiSession.lastPowerW != null || ocpiSession.socPercent != null || (ocpiSession.kwh ?? 0) > 0)) {
+            const startTs = ocpiSession.startDateTime ?? ocpiSession.createdAt ?? new Date();
+            const endTs = ocpiSession.endDateTime ?? ocpiSession.lastUpdated ?? startTs;
+            if (ocpiSession.startSocPercent != null || ocpiSession.lastPowerW != null) {
+              points.push({
+                timestamp: startTs,
+                powerW: ocpiSession.lastPowerW ?? undefined,
+                socPercent: ocpiSession.startSocPercent ?? ocpiSession.socPercent ?? undefined,
+                energyWh: 0,
+              });
+            }
+            if (endTs.getTime() !== startTs.getTime() || points.length === 0) {
+              points.push({
+                timestamp: endTs,
+                powerW: ocpiSession.lastPowerW ?? undefined,
+                socPercent: ocpiSession.socPercent ?? undefined,
+                energyWh: Math.round((ocpiSession.kwh ?? 0) * 1000),
+              });
+            }
+          }
+        }
+
+        const mapped = points
+          .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+          .map((pt, idx) => {
+            const sampledValue: Array<{ measurand: string; value: string; numericValue: number; unit: string }> = [];
+            if (pt.powerW != null) {
+              sampledValue.push({ measurand: 'Power.Active.Import', value: String(pt.powerW), numericValue: pt.powerW, unit: 'W' });
+            }
+            if (pt.socPercent != null) {
+              sampledValue.push({ measurand: 'SoC', value: String(pt.socPercent), numericValue: pt.socPercent, unit: 'Percent' });
+            }
+            if (pt.energyWh != null) {
+              sampledValue.push({ measurand: 'Energy.Active.Import.Register', value: String(pt.energyWh), numericValue: pt.energyWh, unit: 'Wh' });
+            }
+            return {
+              id: `ocpi-mv-${txId}-${idx}`,
+              transactionId: txId,
+              connectorId: 1,
+              timestamp: pt.timestamp,
+              sampledValue,
+            };
+          })
+          .filter((mv) => !q.measurand || mv.sampledValue.some((sv) => sv.measurand === q.measurand));
+
+        res.json({
+          data: mapped.slice(skip, skip + limit),
+          total: mapped.length,
+          page: q.page,
+          limit: q.limit,
+        });
+        return;
+      }
+    }
+
     res.json({ data, total, page: q.page, limit: q.limit });
   }),
 );

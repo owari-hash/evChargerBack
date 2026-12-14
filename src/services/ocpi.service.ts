@@ -845,6 +845,23 @@ export async function upsertOcpiSession(
         lastUpdated: s.last_updated ? new Date(String(s.last_updated)) : new Date(),
         raw: s,
       },
+      ...(lastPowerW !== undefined || socPercent !== undefined || s.kwh !== undefined
+        ? {
+            $push: {
+              telemetryHistory: {
+                $each: [
+                  {
+                    timestamp: s.last_updated ? new Date(String(s.last_updated)) : new Date(),
+                    ...(lastPowerW !== undefined ? { powerW: lastPowerW } : {}),
+                    ...(socPercent !== undefined ? { socPercent } : {}),
+                    ...(s.kwh !== undefined ? { energyWh: Math.round(Number(s.kwh) * 1000) } : {}),
+                  },
+                ],
+                $slice: -500,
+              },
+            },
+          }
+        : {}),
     },
     { upsert: true, new: true },
   );
@@ -1242,7 +1259,26 @@ export async function handleSessionPatch(
 
   const updated = await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },
-    { $set: update },
+    {
+      $set: update,
+      ...(lastPowerW !== undefined || socPercent !== undefined || patch.kwh !== undefined
+        ? {
+            $push: {
+              telemetryHistory: {
+                $each: [
+                  {
+                    timestamp: patch.last_updated ? new Date(String(patch.last_updated)) : new Date(),
+                    ...(lastPowerW !== undefined ? { powerW: lastPowerW } : {}),
+                    ...(socPercent !== undefined ? { socPercent } : {}),
+                    ...(patch.kwh !== undefined ? { energyWh: Math.round(Number(patch.kwh) * 1000) } : {}),
+                  },
+                ],
+                $slice: -500,
+              },
+            },
+          }
+        : {}),
+    },
     { new: true },
   );
   if (updated) {

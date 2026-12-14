@@ -19,6 +19,17 @@ const ocpiSessionSchema = new Schema(
     startSocPercent: { type: Number },
     socPercent: { type: Number },
     lastPowerW: { type: Number },
+    telemetryHistory: {
+      type: [
+        {
+          timestamp: { type: Date, required: true },
+          powerW: { type: Number },
+          socPercent: { type: Number },
+          energyWh: { type: Number },
+        },
+      ],
+      default: [],
+    },
     cdrToken: { type: Schema.Types.Mixed },
     authMethod: { type: String },
     authorizationReference: { type: String, index: true },
