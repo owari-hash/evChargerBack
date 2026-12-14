@@ -10,7 +10,6 @@ import { CHARGER_MN_CODE } from '../../services/ocpi.service';
 import { overlayOcpiConnectors } from './chargePoints.routes';
 import { DiagnosticsJob, FirmwareJob } from '../../models/Job';
 import { MeterValue } from '../../models/MeterValue';
-import { OcpiLocation } from '../../models/OcpiLocation';
 import { OcpiSession } from '../../models/OcpiSession';
 import { Reservation } from '../../models/Reservation';
 import { SecurityEvent } from '../../models/Security';
