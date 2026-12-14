@@ -8,6 +8,8 @@ import type { StoredUser } from './store';
  */
 export const CURRENT_TERMS_VERSION = '2026-12-14';
 
-export function hasAcceptedCurrentTerms(user: Pick<StoredUser, 'termsAcceptedVersion'>): boolean {
-  return user.termsAcceptedVersion === CURRENT_TERMS_VERSION;
+export function hasAcceptedCurrentTerms(
+  user: Pick<StoredUser, 'termsAcceptedVersion' | 'termsAcceptedAt'>,
+): boolean {
+  return Boolean(user.termsAcceptedVersion || user.termsAcceptedAt);
 }
