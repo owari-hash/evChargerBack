@@ -14,7 +14,7 @@ import { TRANSACTION_STATUSES } from '../../models/enums';
 import { connectionManager } from '../../ocpp/manager';
 import { closeFromLastMeter } from '../../services/transaction.service';
 import { refundTransaction } from '../../services/refund.service';
-import { issueEBarimtForTransaction } from '../../services/ebarimt.service';
+import { issueEBarimtForPartnerSession, issueEBarimtForTransaction } from '../../services/ebarimt.service';
 import { store } from '../../driver/store';
 import { operatorStationFault } from '../../driver/station-faults';
 import {
@@ -62,6 +62,7 @@ function mapOcpiSessionRow(
     kwh?: number;
     socPercent?: number;
     totalCost?: { excl_vat?: number; incl_vat?: number };
+    ebarimt?: unknown;
   },
   locById: Map<string, { name?: string; customName?: string; mappedCpId?: string; evses?: Array<{ uid?: string }> }>,
   driversByIdTag: Map<string, { name?: string; phone?: string; vehicleBrand?: string; vehicleModel?: string }>,
@@ -101,6 +102,7 @@ function mapOcpiSessionRow(
     lastSocPercent: s.socPercent,
     tariffPerKwh: kwh > 0 && cost > 0 ? Math.round(cost / kwh) : undefined,
     stopReason: s.status === 'INVALID' ? 'EVDisconnected' : undefined,
+    ebarimt: s.ebarimt,
     isOcpi: true,
     ocpiSessionId: s.sessionId,
   };
@@ -494,7 +496,13 @@ transactionsRouter.post(
   validate(ebarimtSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof ebarimtSchema>;
-    const tx = await issueEBarimtForTransaction(Number(req.params.id), body);
+    const id = Number(req.params.id);
+    if (id < 0) {
+      const ocpi = await issueEBarimtForPartnerSession(id, body);
+      res.json({ ...ocpi.toJSON(), ebarimt: ocpi.ebarimt });
+      return;
+    }
+    const tx = await issueEBarimtForTransaction(id, body);
     res.json(tx.toJSON());
   }),
 );

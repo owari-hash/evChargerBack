@@ -1016,11 +1016,11 @@ const bulkStatementQuery = z.object({
  * GET /api/drivers/export/statements?from=&to=&chargePointId=
  * Statements for many drivers at once: per-driver totals and wallet reconciliation,
  * a driver × station breakdown, every session and every wallet movement, each row
- * tagged with its driver. Operators and admins only (it exposes every wallet).
+ * tagged with its driver. Client accounts only see sessions on their own/linked
+ * stations and do not receive wallet balances or ledgers.
  */
 driversRouter.get(
   '/export/statements',
-  requireOperator,
   validate(bulkStatementQuery, 'query'),
   asyncHandler(async (req, res) => {
     const q = req.query as unknown as z.infer<typeof bulkStatementQuery>;
@@ -1029,14 +1029,36 @@ driversRouter.get(
     if (q.to) range.$lt = q.to;
     const hasRange = Object.keys(range).length > 0;
 
+    const clientScoped = Boolean((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user?.clientId);
+    let clientTxMatch: Record<string, unknown> | null = null;
+    if (clientScoped) {
+      const clientOid = new Types.ObjectId(String(req.user?.clientId));
+      const clientStations = await ChargePoint.find({
+        $or: [{ clientId: clientOid }, { linkedClientIds: clientOid }],
+      })
+        .select('_id')
+        .lean();
+      const stationOids = clientStations.map((s) => s._id);
+      clientTxMatch =
+        stationOids.length > 0
+          ? { $or: [{ clientId: clientOid }, { chargePointId: { $in: stationOids } }] }
+          : { clientId: clientOid };
+    }
+
     let station: { id: string; name: string; cpId: string } | null = null;
     if (q.chargePointId) {
       const cp = await ChargePoint.findOne(
         Types.ObjectId.isValid(q.chargePointId) ? { _id: q.chargePointId } : { cpId: q.chargePointId },
       )
-        .select('name cpId')
+        .select('name cpId clientId linkedClientIds')
         .lean();
       if (!cp) throw badRequest('Charge point not found');
+      if (clientScoped) {
+        const cid = String(req.user?.clientId);
+        const allowed =
+          String(cp.clientId) === cid || (cp.linkedClientIds ?? []).some((id) => String(id) === cid);
+        if (!allowed) throw badRequest('Charge point not found');
+      }
       station = { id: String(cp._id), name: cp.name ?? cp.cpId, cpId: cp.cpId };
     }
 
@@ -1078,25 +1100,28 @@ driversRouter.get(
       idTag: { $in: scopedTags },
       status: { $ne: 'Rejected' },
       ...(hasRange ? { startTimestamp: range } : {}),
+      ...(clientTxMatch ?? {}),
     })
       .populate('chargePointId', 'name cpId')
       .sort({ startTimestamp: 1 })
       .lean();
 
     // ---- Wallet ledger ---------------------------------------------------
-    const [wallets, entries, openings] = await Promise.all([
-      Wallet.find({ ownerType: 'USER', ownerId: { $in: scopedIds } }).lean(),
-      WalletEntry.find({ ownerType: 'USER', ownerId: { $in: scopedIds }, ...(hasRange ? { createdAt: range } : {}) })
-        .sort({ createdAt: 1, _id: 1 })
-        .lean(),
-      q.from
-        ? WalletEntry.aggregate<{ _id: string; balanceAfter: number }>([
-            { $match: { ownerType: 'USER', ownerId: { $in: scopedIds }, createdAt: { $lt: q.from } } },
-            { $sort: { createdAt: -1, _id: -1 } },
-            { $group: { _id: '$ownerId', balanceAfter: { $first: '$balanceAfter' } } },
-          ])
-        : Promise.resolve([]),
-    ]);
+    const [wallets, entries, openings] = clientScoped
+      ? [[], [], []]
+      : await Promise.all([
+          Wallet.find({ ownerType: 'USER', ownerId: { $in: scopedIds } }).lean(),
+          WalletEntry.find({ ownerType: 'USER', ownerId: { $in: scopedIds }, ...(hasRange ? { createdAt: range } : {}) })
+            .sort({ createdAt: 1, _id: 1 })
+            .lean(),
+          q.from
+            ? WalletEntry.aggregate<{ _id: string; balanceAfter: number }>([
+                { $match: { ownerType: 'USER', ownerId: { $in: scopedIds }, createdAt: { $lt: q.from } } },
+                { $sort: { createdAt: -1, _id: -1 } },
+                { $group: { _id: '$ownerId', balanceAfter: { $first: '$balanceAfter' } } },
+              ])
+            : Promise.resolve([]),
+        ]);
     const walletByOwner = new Map(wallets.map((w) => [w.ownerId, w]));
     const openingByOwner = new Map(openings.map((o) => [o._id, o.balanceAfter]));
 
@@ -1197,7 +1222,7 @@ driversRouter.get(
           id: driverId,
           name: d.name ?? 'Нэргүй жолооч',
           phone: d.phone ?? '',
-          email: d.email ?? '',
+          email: clientScoped ? '' : (d.email ?? ''),
           vehicle: [d.vehicleBrand, d.vehicleModel].filter(Boolean).join(' '),
           isInternal: Boolean(d.isInternal),
           cards: [...tagToDriver.entries()].filter(([, o]) => o === driverId).map(([t]) => t),
@@ -1208,15 +1233,17 @@ driversRouter.get(
           paidDirect: r2(own.reduce((a, s) => a + s.directPaid, 0)),
           unknownPayment: own.filter((s) => s.paidBy === 'Тодорхойгүй').length,
           stations: [...perStation.values()].sort((a, b) => b.cost - a.cost),
-          wallet: {
-            ...summary,
-            currentBalance,
-            currentMatchesLedger: rangeReachesNow
-              ? ownEntries.length || q.from
-                ? Math.abs(currentBalance - summary.closingBalance) < 0.01
-                : currentBalance === 0
-              : null,
-          },
+          wallet: clientScoped
+            ? null
+            : {
+                ...summary,
+                currentBalance,
+                currentMatchesLedger: rangeReachesNow
+                  ? ownEntries.length || q.from
+                    ? Math.abs(currentBalance - summary.closingBalance) < 0.01
+                    : currentBalance === 0
+                  : null,
+              },
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -1226,6 +1253,7 @@ driversRouter.get(
     res.json({
       period: { from: q.from ?? null, to: q.to ?? null },
       station,
+      walletHidden: clientScoped,
       drivers: driverRows,
       sessions: sessions.filter((s) => included.has(s.driverId)),
       ledger: ledger.filter((l) => included.has(String(l.driverId))),

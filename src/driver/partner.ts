@@ -165,7 +165,13 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
   const evses = (loc.evses ?? []).filter((e) => e.status !== 'REMOVED');
 
   const connectors: StationConnector[] = evses.map((evse, i) => {
-    const plug = evse.connectors?.[0];
+    const evseConnectors = evse.connectors ?? [];
+    const mappedType = evseConnectors
+      .map((c) => (c.standard ? STANDARD_TYPES[c.standard] : undefined))
+      .find((t): t is ConnectorType => Boolean(t));
+    const maxW = evseConnectors
+      .map((c) => c.max_electric_power)
+      .find((p): p is number => typeof p === 'number' && p > 0);
     const status = EVSE_STATUS[evse.status ?? 'UNKNOWN'] ?? 'Unavailable';
     const customLabel =
       evse.uid && loc.evseLabels
@@ -180,16 +186,20 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
       errorCode: evse.status === 'OUTOFORDER' ? 'OtherError' : 'NoError',
       availability:
         evse.status === 'OUTOFORDER' || evse.status === 'INOPERATIVE' ? 'Inoperative' : 'Operative',
-      type: plug?.standard ? STANDARD_TYPES[plug.standard] : undefined,
-      powerKw:
-        typeof plug?.max_electric_power === 'number'
-          ? Math.round(plug.max_electric_power / 1000)
-          : undefined,
-      label: customLabel?.trim() || evse.evse_id,
+      type: mappedType,
+      powerKw: maxW ? Math.round(maxW / 1000) : undefined,
+      label: customLabel?.trim() || evse.evse_id || `#${i + 1}`,
       currentTransactionId: null,
       statusTimestamp: evse.last_updated,
     };
   });
+
+  const lastSeenDates = evses
+    .map((e) => (e.last_updated ? new Date(e.last_updated).getTime() : 0))
+    .filter((ms) => Number.isFinite(ms) && ms > 0);
+  const lastSeenAt = lastSeenDates.length
+    ? new Date(Math.max(...lastSeenDates)).toISOString()
+    : undefined;
 
   const isOnline = evses.some((e) => e.status && e.status !== 'UNKNOWN');
   const availableConnectors = connectors.filter(
@@ -234,6 +244,7 @@ export function toPartnerStation(loc: RawLocation, tariffs: Map<string, PartnerT
     operator,
     partner: true,
     isOnline,
+    lastSeenAt,
     connectors,
     totalConnectors: connectors.length,
     availableConnectors,
