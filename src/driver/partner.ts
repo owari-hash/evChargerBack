@@ -4,6 +4,7 @@ import { Transaction } from '../models/Transaction';
 import {
   CHARGER_MN_CODE,
   ocpiDriverTxId,
+  refreshOcpiLocation,
   startOcpiSession,
   stopOcpiSession,
 } from '../services/ocpi.service';
@@ -272,9 +273,11 @@ export async function listPartnerStations(): Promise<Station[]> {
 
 export async function getPartnerStation(stationId: string): Promise<Station | null> {
   if (!isPartnerStationId(stationId) || !(await partnerLinkUp())) return null;
+  const locId = locationIdFor(stationId);
+  await refreshOcpiLocation(locId).catch(() => undefined);
   const loc = await OcpiLocation.findOne({
     connectionCode: CHARGER_MN_CODE,
-    locationId: locationIdFor(stationId),
+    locationId: locId,
     publish: { $ne: false },
   }).lean<RawLocation>();
   return loc ? toPartnerStation(loc, await loadTariffs()) : null;
@@ -293,7 +296,9 @@ interface RawOcpiSession {
   startDateTime?: Date;
   endDateTime?: Date;
   kwh?: number;
+  startSocPercent?: number;
   socPercent?: number;
+  lastPowerW?: number;
   totalCost?: { excl_vat?: number; incl_vat?: number };
   cdrToken?: { uid?: string };
   ebarimt?: EBarimtData;
@@ -345,6 +350,7 @@ function toDriverSession(
     startTimestamp: (s.startDateTime ?? s.createdAt ?? new Date()).toISOString(),
     stopTimestamp: status === 'Completed' ? s.endDateTime?.toISOString() : undefined,
     energyKwh: Number(kwh.toFixed(3)),
+    lastPowerW: s.lastPowerW,
     lastSocPercent: s.socPercent,
     cost,
     energyCost: cost,

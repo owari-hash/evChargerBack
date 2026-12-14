@@ -60,7 +60,9 @@ function mapOcpiSessionRow(
     endDateTime?: Date;
     createdAt?: Date;
     kwh?: number;
+    startSocPercent?: number;
     socPercent?: number;
+    lastPowerW?: number;
     totalCost?: { excl_vat?: number; incl_vat?: number };
     ebarimt?: unknown;
   },
@@ -99,7 +101,9 @@ function mapOcpiSessionRow(
     energyKwh: Number(kwh.toFixed(3)),
     cost,
     totalCost: cost,
+    startSocPercent: s.startSocPercent,
     lastSocPercent: s.socPercent,
+    lastPowerW: s.lastPowerW,
     tariffPerKwh: kwh > 0 && cost > 0 ? Math.round(cost / kwh) : undefined,
     stopReason: s.status === 'INVALID' ? 'EVDisconnected' : undefined,
     ebarimt: s.ebarimt,

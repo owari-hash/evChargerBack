@@ -471,6 +471,59 @@ export async function syncLocations(): Promise<{ count: number }> {
   return { count: items.length };
 }
 
+const lastLocationRefreshAt = new Map<string, number>();
+
+/**
+ * Fetches a single location (`GET /cpo/locations/{location_id}`) as recommended
+ * by charger.mn/docs/#location-one when a driver selects a station, so live EVSE
+ * status is fresh even if a PATCH webhook was missed.
+ */
+export async function refreshOcpiLocation(locationId: string, minIntervalMs = 15_000): Promise<void> {
+  const now = Date.now();
+  const prev = lastLocationRefreshAt.get(locationId) ?? 0;
+  if (now - prev < minIntervalMs) return;
+  lastLocationRefreshAt.set(locationId, now);
+
+  const conn = await ensureOcpiConnection();
+  if (conn.status !== 'CONNECTED' || !conn.tokenC) return;
+  const base = conn.endpoints.get('locations');
+  if (!base) return;
+
+  const url = `${base.replace(/\/+$/, '')}/${encodeURIComponent(locationId)}`;
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Token ${encodeOcpiToken(conn.tokenC)}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(4_000),
+  });
+  if (!res.ok) return;
+  const json = (await res.json().catch(() => null)) as { status_code?: number; data?: Record<string, unknown> } | null;
+  if (json?.status_code !== 1000 || !json.data) return;
+
+  const loc = json.data;
+  await OcpiLocation.findOneAndUpdate(
+    { connectionCode: conn.code, locationId },
+    {
+      $set: {
+        countryCode: String(loc.country_code ?? conn.cpoCountryCode),
+        partyId: String(loc.party_id ?? conn.cpoPartyId),
+        publish: loc.publish !== false,
+        name: loc.name ? String(loc.name) : undefined,
+        address: loc.address ? String(loc.address) : undefined,
+        city: loc.city ? String(loc.city) : undefined,
+        country: loc.country ? String(loc.country) : undefined,
+        coordinates: loc.coordinates,
+        timeZone: loc.time_zone ? String(loc.time_zone) : 'Asia/Ulaanbaatar',
+        evses: Array.isArray(loc.evses) ? loc.evses : [],
+        lastUpdated: loc.last_updated ? new Date(String(loc.last_updated)) : new Date(),
+        raw: loc,
+      },
+    },
+    { upsert: true },
+  );
+}
+
 export async function syncTariffs(): Promise<{ count: number }> {
   const conn = await ensureOcpiConnection();
   if (conn.status !== 'CONNECTED' || !conn.tokenC) throw badRequest('OCPI connection is not active');
@@ -503,18 +556,32 @@ export async function syncTariffs(): Promise<{ count: number }> {
   return { count: items.length };
 }
 
-function extractSocFromPeriods(periods: unknown): number | undefined {
-  if (!Array.isArray(periods)) return undefined;
-  for (let i = periods.length - 1; i >= 0; i--) {
+function extractTelemetryFromPeriods(periods: unknown): {
+  firstSocPercent?: number;
+  socPercent?: number;
+  lastPowerW?: number;
+} {
+  if (!Array.isArray(periods)) return {};
+  let firstSocPercent: number | undefined;
+  let socPercent: number | undefined;
+  let lastPowerW: number | undefined;
+
+  for (let i = 0; i < periods.length; i++) {
     const dims = (periods[i] as { dimensions?: Array<{ type?: string; volume?: number }> })?.dimensions;
     if (!Array.isArray(dims)) continue;
-    for (let j = dims.length - 1; j >= 0; j--) {
-      if (dims[j]?.type === 'STATE_OF_CHARGE' && typeof dims[j]?.volume === 'number') {
-        return Math.max(0, Math.min(100, Math.round(dims[j].volume!)));
+    for (let j = 0; j < dims.length; j++) {
+      const dim = dims[j];
+      if (!dim || typeof dim.volume !== 'number') continue;
+      if (dim.type === 'STATE_OF_CHARGE') {
+        const clamped = Math.max(0, Math.min(100, Math.round(dim.volume)));
+        if (firstSocPercent === undefined) firstSocPercent = clamped;
+        socPercent = clamped;
+      } else if (dim.type === 'POWER' && dim.volume >= 0) {
+        lastPowerW = Math.round(dim.volume * 1000);
       }
     }
   }
-  return undefined;
+  return { firstSocPercent, socPercent, lastPowerW };
 }
 
 async function processPartnerOcpiSessionLifecycle(
@@ -687,8 +754,11 @@ export async function upsertOcpiSession(
 ): Promise<void> {
   const sessionId = String(s.id ?? '');
   if (!sessionId) throw badRequest('Session missing id');
-  const socPercent = extractSocFromPeriods(s.charging_periods);
-  const existed = await OcpiSession.exists({ connectionCode, sessionId });
+  const { firstSocPercent, socPercent, lastPowerW } = extractTelemetryFromPeriods(s.charging_periods);
+  const existing = await OcpiSession.findOne({ connectionCode, sessionId })
+    .select('_id startSocPercent')
+    .lean();
+  const existed = Boolean(existing);
 
   const doc = await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },
@@ -700,7 +770,11 @@ export async function upsertOcpiSession(
         startDateTime: s.start_date_time ? new Date(String(s.start_date_time)) : undefined,
         endDateTime: s.end_date_time ? new Date(String(s.end_date_time)) : undefined,
         kwh: typeof s.kwh === 'number' ? s.kwh : Number(s.kwh ?? 0),
+        ...(existing?.startSocPercent == null && (firstSocPercent ?? socPercent) !== undefined
+          ? { startSocPercent: firstSocPercent ?? socPercent }
+          : {}),
         ...(socPercent !== undefined ? { socPercent } : {}),
+        ...(lastPowerW !== undefined ? { lastPowerW } : {}),
         cdrToken: s.cdr_token,
         authMethod: s.auth_method ? String(s.auth_method) : undefined,
         authorizationReference: s.authorization_reference ? String(s.authorization_reference) : undefined,
@@ -1093,17 +1167,27 @@ export async function handleSessionPatch(
   if (patch.status !== undefined) update.status = String(patch.status);
   if (patch.end_date_time !== undefined) update.endDateTime = new Date(String(patch.end_date_time));
   if (patch.last_updated !== undefined) update.lastUpdated = new Date(String(patch.last_updated));
-  const socPercent = extractSocFromPeriods(patch.charging_periods);
+  const { firstSocPercent, socPercent, lastPowerW } = extractTelemetryFromPeriods(patch.charging_periods);
   if (socPercent !== undefined) update.socPercent = socPercent;
+  if (lastPowerW !== undefined) update.lastPowerW = lastPowerW;
+
+  const existing = await OcpiSession.findOne({ connectionCode, sessionId })
+    .select('_id startSocPercent')
+    .lean();
+  if (!existing) {
+    await upsertOcpiSession(connectionCode, { id: sessionId, ...patch });
+    return;
+  }
+  if (existing.startSocPercent == null && (firstSocPercent ?? socPercent) !== undefined) {
+    update.startSocPercent = firstSocPercent ?? socPercent;
+  }
 
   const updated = await OcpiSession.findOneAndUpdate(
     { connectionCode, sessionId },
     { $set: update },
     { new: true },
   );
-  if (!updated) {
-    await upsertOcpiSession(connectionCode, { id: sessionId, ...patch });
-  } else {
+  if (updated) {
     await processPartnerOcpiSessionLifecycle(updated, false);
   }
 }
