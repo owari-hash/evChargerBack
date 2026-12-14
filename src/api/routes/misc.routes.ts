@@ -5,6 +5,9 @@ import { z } from 'zod';
 import { ChargePoint } from '../../models/ChargePoint';
 import { ChargingProfile } from '../../models/ChargingProfile';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
+import { overlayOcpiConnectors } from './chargePoints.routes';
 import { DiagnosticsJob, FirmwareJob } from '../../models/Job';
 import { MeterValue } from '../../models/MeterValue';
 import { Reservation } from '../../models/Reservation';
@@ -439,24 +442,59 @@ connectorsRouter.get(
     if (q.status) filter.status = q.status;
 
     const { skip, limit } = paginate(q);
-    const countFilter: Record<string, unknown> = {};
-    if (filter.chargePointId) countFilter.chargePointId = filter.chargePointId;
-    countFilter.connectorId = { $gt: 0 };
+    const baseFilter: Record<string, unknown> = {};
+    if (filter.chargePointId) baseFilter.chargePointId = filter.chargePointId;
 
-    const [data, total, statusAgg] = await Promise.all([
-      Connector.find(filter)
-        .sort({ chargePointId: 1, connectorId: 1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Connector.countDocuments(filter),
-      Connector.aggregate([
-        { $match: countFilter },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]),
-    ]);
-    const statusCounts = Object.fromEntries(statusAgg.map((s: { _id: string; count: number }) => [s._id, s.count]));
-    res.json({ data, total, page: q.page, limit: q.limit, statusCounts });
+    const allConnectors = await Connector.find(baseFilter)
+      .sort({ chargePointId: 1, connectorId: 1 })
+      .lean();
+
+    const cpObjIds = [...new Set(allConnectors.map((c) => String(c.chargePointId)))];
+    const cps = cpObjIds.length > 0
+      ? await ChargePoint.find({ _id: { $in: cpObjIds } }).select('_id cpId lastSeenAt').lean()
+      : [];
+    const cpById = new Map(cps.map((cp) => [String(cp._id), cp]));
+    const cpIds = cps.map((cp) => cp.cpId);
+    const ocpiLocs = cpIds.length > 0
+      ? await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: cpIds } })
+          .select('locationId mappedCpId evses')
+          .lean()
+      : [];
+    const ocpiByCpId = new Map(
+      ocpiLocs.filter((l) => l.mappedCpId).map((l) => [l.mappedCpId!, l]),
+    );
+
+    const byCp = new Map<string, typeof allConnectors>();
+    for (const c of allConnectors) {
+      const k = String(c.chargePointId);
+      const list = byCp.get(k);
+      if (list) list.push(c);
+      else byCp.set(k, [c]);
+    }
+
+    const overlaidAll: any[] = [];
+    for (const [cpKey, list] of byCp) {
+      const cp = cpById.get(cpKey);
+      const ocpiLoc = cp ? ocpiByCpId.get(cp.cpId) : undefined;
+      const resOverlay = overlayOcpiConnectors(
+        cp ? connectionManager.isOnline(cp.cpId) : false,
+        cp?.lastSeenAt,
+        list,
+        ocpiLoc,
+      );
+      overlaidAll.push(...resOverlay.connectors);
+    }
+
+    const statusCounts: Record<string, number> = {};
+    for (const c of overlaidAll) {
+      if ((c.connectorId ?? 0) > 0 && c.status) {
+        statusCounts[c.status] = (statusCounts[c.status] ?? 0) + 1;
+      }
+    }
+
+    const filtered = q.status ? overlaidAll.filter((c) => c.status === q.status) : overlaidAll;
+    const data = filtered.slice(skip, skip + limit);
+    res.json({ data, total: filtered.length, page: q.page, limit: q.limit, statusCounts });
   }),
 );
 

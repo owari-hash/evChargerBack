@@ -52,7 +52,7 @@ const OCPI_TO_CONNECTOR_STATUS: Record<string, string> = {
   REMOVED: 'Unavailable',
 };
 
-function overlayOcpiConnectors(
+export function overlayOcpiConnectors(
   cpOnline: boolean,
   cpLastSeenAt: Date | string | null | undefined,
   connectors: any[],
