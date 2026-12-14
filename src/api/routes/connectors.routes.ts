@@ -5,8 +5,12 @@ import { badRequest, conflict, forbidden, notFound } from '../../lib/errors';
 import { isConnectorCode } from '../../lib/connectorCode';
 import { ChargePoint } from '../../models/ChargePoint';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
 import { Transaction } from '../../models/Transaction';
 import { CONNECTOR_TYPES } from '../../models/enums';
+import { connectionManager } from '../../ocpp/manager';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
+import { overlayOcpiConnectors } from './chargePoints.routes';
 import { connectorQrUrl, mintUniqueCode } from '../../services/connector.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
 
@@ -44,18 +48,28 @@ connectorAdminRouter.get(
     const { id } = req.params;
     if (!isValidObjectId(id)) throw badRequest('Invalid charge point id');
 
+    const cp = await ChargePoint.findById(id).select('cpId clientId linkedClientIds lastSeenAt').lean();
+    if (!cp) throw notFound('Charge point not found');
+
     if ((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId) {
-      const cp = await ChargePoint.findById(id).select('clientId linkedClientIds').lean();
-      if (!cp) throw notFound('Charge point not found');
       const isOwner = String(cp.clientId ?? '') === String(req.user?.clientId);
       const isLinked = (cp.linkedClientIds ?? []).some((cid) => String(cid) === String(req.user?.clientId));
       if (!isOwner && !isLinked) throw forbidden('Access denied');
     }
 
-    const rows = await Connector.find({ chargePointId: id })
-      .sort({ connectorId: 1 })
-      .lean();
-    res.json({ data: rows.map(present), total: rows.length });
+    const [rows, ocpiLoc] = await Promise.all([
+      Connector.find({ chargePointId: id }).sort({ connectorId: 1 }).lean(),
+      OcpiLocation.findOne({ connectionCode: CHARGER_MN_CODE, mappedCpId: cp.cpId })
+        .select('locationId mappedCpId evses')
+        .lean(),
+    ]);
+    const overlaid = overlayOcpiConnectors(
+      connectionManager.isOnline(cp.cpId),
+      cp.lastSeenAt,
+      rows,
+      ocpiLoc,
+    );
+    res.json({ data: overlaid.connectors, total: overlaid.connectors.length });
   }),
 );
 

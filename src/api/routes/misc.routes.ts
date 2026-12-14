@@ -10,6 +10,8 @@ import { CHARGER_MN_CODE } from '../../services/ocpi.service';
 import { overlayOcpiConnectors } from './chargePoints.routes';
 import { DiagnosticsJob, FirmwareJob } from '../../models/Job';
 import { MeterValue } from '../../models/MeterValue';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { OcpiSession } from '../../models/OcpiSession';
 import { Reservation } from '../../models/Reservation';
 import { SecurityEvent } from '../../models/Security';
 import { Transaction } from '../../models/Transaction';
@@ -222,9 +224,8 @@ statsRouter.get(
     }
 
     const [
-      chargePoints,
-      online,
-      connectorsByStatus,
+      cpDocs,
+      allConnectors,
       activeTransactions,
       transactions24h,
       energyAgg,
@@ -232,12 +233,8 @@ statsRouter.get(
       refundedTxAgg,
       refundedPayAgg,
     ] = await Promise.all([
-      ChargePoint.countDocuments(cpFilter),
-      ChargePoint.countDocuments(cpOnlineFilter),
-      Connector.aggregate([
-        { $match: connMatch },
-        { $group: { _id: '$status', count: { $sum: 1 } } },
-      ]),
+      ChargePoint.find(cpFilter).select('_id cpId isOnline lastSeenAt').lean(),
+      Connector.find(connMatch).lean(),
       Transaction.countDocuments(txActiveFilter),
       Transaction.countDocuments(tx24hFilter),
       Transaction.aggregate([
@@ -288,6 +285,48 @@ statsRouter.get(
       ]),
     ]);
 
+    const cpIds = cpDocs.map((c) => c.cpId);
+    const ocpiLocs = cpIds.length > 0
+      ? await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: cpIds } })
+          .select('locationId mappedCpId evses')
+          .lean()
+      : [];
+    const ocpiByCpId = new Map(
+      ocpiLocs.filter((l) => l.mappedCpId).map((l) => [l.mappedCpId!, l]),
+    );
+    const connsByCpId = new Map<string, typeof allConnectors>();
+    for (const c of allConnectors) {
+      const k = String(c.chargePointId);
+      const list = connsByCpId.get(k);
+      if (list) list.push(c);
+      else connsByCpId.set(k, [c]);
+    }
+
+    let online = 0;
+    const connectorsMap: Record<string, number> = {};
+    for (const cp of cpDocs) {
+      const overlaid = overlayOcpiConnectors(
+        connectionManager.isOnline(cp.cpId) || Boolean(cp.isOnline),
+        cp.lastSeenAt,
+        connsByCpId.get(String(cp._id)) ?? [],
+        ocpiByCpId.get(cp.cpId),
+      );
+      if (overlaid.isOnline) online += 1;
+      for (const c of overlaid.connectors) {
+        if ((c.connectorId ?? 0) > 0 && c.status) {
+          connectorsMap[c.status] = (connectorsMap[c.status] ?? 0) + 1;
+        }
+      }
+    }
+    const chargePoints = cpDocs.length;
+
+    const ocpiLocIds = ocpiLocs.map((l) => l.locationId);
+    const activeOcpiTransactions = await OcpiSession.countDocuments({
+      connectionCode: CHARGER_MN_CODE,
+      status: { $in: ['ACTIVE', 'PENDING', 'RESERVATION'] },
+      ...(clientOid ? { locationId: { $in: ocpiLocIds } } : {}),
+    });
+
     const txRefundCount = refundedTxAgg[0]?.count ?? 0;
     const txRefundAmount = refundedTxAgg[0]?.amount ?? 0;
     const payRefundCount = clientOid ? 0 : (refundedPayAgg[0]?.count ?? 0);
@@ -298,11 +337,9 @@ statsRouter.get(
     res.json({
       chargePoints: { total: chargePoints, online, offline: chargePoints - online },
       liveConnections: connectionManager.size,
-      connectors: Object.fromEntries(
-        connectorsByStatus.map((c: { _id: string; count: number }) => [c._id, c.count]),
-      ),
+      connectors: connectorsMap,
       transactions: {
-        active: activeTransactions,
+        active: activeTransactions + activeOcpiTransactions,
         last24h: transactions24h,
         completedLast24h: energyAgg[0]?.count ?? 0,
       },

@@ -7,6 +7,9 @@ import { Client } from '../../models/Client';
 import { User, hashPassword } from '../../models/User';
 import { ChargePoint } from '../../models/ChargePoint';
 import { Connector } from '../../models/Connector';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
+import { overlayOcpiConnectors } from './chargePoints.routes';
 import { connectionManager } from '../../ocpp/manager';
 import {
   asyncHandler,
@@ -143,17 +146,38 @@ clientsRouter.get(
       .sort({ cpId: 1 })
       .lean();
     const stationIds = stations.map((s) => s._id);
-    const connectors = await Connector.find({ chargePointId: { $in: stationIds } }).lean();
+    const cpIds = stations.map((s) => s.cpId);
+    const [connectors, ocpiLocs] = await Promise.all([
+      Connector.find({ chargePointId: { $in: stationIds } }).lean(),
+      cpIds.length > 0
+        ? OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: cpIds } })
+            .select('locationId mappedCpId evses')
+            .lean()
+        : [],
+    ]);
+    const ocpiByCpId = new Map(
+      ocpiLocs.filter((l) => l.mappedCpId).map((l) => [l.mappedCpId!, l]),
+    );
 
-    const populatedStations = stations.map((cp) => ({
-      ...cp,
-      id: String(cp._id),
-      owned: String(cp.clientId ?? '') === String(client._id),
-      isOnline: connectionManager.isOnline(cp.cpId),
-      connectors: connectors
+    const populatedStations = stations.map((cp) => {
+      const cpConnectors = connectors
         .filter((c) => String(c.chargePointId) === String(cp._id))
-        .sort((a, b) => a.connectorId - b.connectorId),
-    }));
+        .sort((a, b) => a.connectorId - b.connectorId);
+      const overlaid = overlayOcpiConnectors(
+        connectionManager.isOnline(cp.cpId),
+        cp.lastSeenAt,
+        cpConnectors,
+        ocpiByCpId.get(cp.cpId),
+      );
+      return {
+        ...cp,
+        id: String(cp._id),
+        owned: String(cp.clientId ?? '') === String(client._id),
+        isOnline: overlaid.isOnline,
+        lastSeenAt: overlaid.lastSeenAt,
+        connectors: overlaid.connectors,
+      };
+    });
 
     const userAccount = await User.findOne({ clientId: client._id })
       .select('email isActive lastLoginAt')
