@@ -23,7 +23,7 @@ import {
   type OcpiConnectionDoc,
 } from '../models';
 import type { OcpiCommandDoc } from '../models/OcpiCommand';
-import { debit, findWallet, isInternalTag, resolveWalletOwnerForIdTag } from './wallet.service';
+import { balanceOf, debit, findWallet, isInternalTag, resolveWalletOwnerForIdTag } from './wallet.service';
 
 export const CHARGER_MN_CODE = 'charger_mn';
 
@@ -584,11 +584,69 @@ function extractTelemetryFromPeriods(periods: unknown): {
   return { firstSocPercent, socPercent, lastPowerW };
 }
 
+async function resolveOcpiSessionTariffPerKwh(
+  connectionCode: string,
+  locationId?: string,
+  evseUid?: string,
+): Promise<number> {
+  try {
+    if (locationId) {
+      const loc = await OcpiLocation.findOne({ connectionCode, locationId }).select('evses').lean();
+      const evses = (loc?.evses ?? []) as Array<{ uid?: string; connectors?: Array<{ tariff_ids?: string[] }> }>;
+      const evse = (evseUid ? evses.find((e) => e?.uid === evseUid) : evses[0]) ?? evses[0];
+      const tariffId = evse?.connectors?.[0]?.tariff_ids?.[0];
+      if (tariffId) {
+        const tariff = await OcpiTariff.findOne({ connectionCode, tariffId }).select('elements').lean();
+        const elements = (tariff?.elements ?? []) as Array<{
+          price_components?: Array<{ type?: string; price?: number; vat?: number }>;
+        }>;
+        for (const el of elements) {
+          const energy = el.price_components?.find((c) => c.type === 'ENERGY');
+          if (energy && typeof energy.price === 'number' && energy.price > 0) {
+            return Math.round(energy.price * (1 + (energy.vat ?? 0) / 100));
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall back to default tariff below
+  }
+  return 1000;
+}
+
 async function processPartnerOcpiSessionLifecycle(
   doc: any,
   isNew: boolean,
 ): Promise<void> {
   if (!doc) return;
+
+  // Populate initial prepaid limit (Боломжит кВт) once, matching native startTransaction
+  const tokenUidForLimit = (doc.cdrToken as { uid?: string } | undefined)?.uid;
+  if (doc.maxAllowedEnergyKwh == null && tokenUidForLimit) {
+    try {
+      const [isInternal, owner] = await Promise.all([
+        isInternalTag(tokenUidForLimit),
+        resolveWalletOwnerForIdTag(tokenUidForLimit),
+      ]);
+      if (!isInternal && owner && owner.ownerType !== 'CLIENT') {
+        const balance = await balanceOf(owner);
+        if (balance > 0) {
+          const tariff = await resolveOcpiSessionTariffPerKwh(doc.connectionCode, doc.locationId, doc.evseUid);
+          if (tariff > 0) {
+            const maxAllowedEnergyKwh = Math.floor((balance / tariff) * 1000) / 1000;
+            doc.maxAllowedCost = balance;
+            doc.maxAllowedEnergyKwh = maxAllowedEnergyKwh;
+            await OcpiSession.updateOne(
+              { _id: doc._id },
+              { $set: { maxAllowedCost: balance, maxAllowedEnergyKwh } },
+            );
+          }
+        }
+      }
+    } catch (err) {
+      logger.warn({ err, sessionId: doc.sessionId }, 'could not resolve initial wallet limit for OCPI session');
+    }
+  }
 
   // Link partner metadata from the originating START_SESSION OcpiCommand if not yet attached
   if (!doc.partnerMerchantId) {

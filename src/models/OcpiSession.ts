@@ -14,6 +14,8 @@ const ocpiSessionSchema = new Schema(
     startDateTime: { type: Date },
     endDateTime: { type: Date },
     kwh: { type: Number, default: 0 },
+    maxAllowedCost: { type: Number },
+    maxAllowedEnergyKwh: { type: Number },
     startSocPercent: { type: Number },
     socPercent: { type: Number },
     lastPowerW: { type: Number },

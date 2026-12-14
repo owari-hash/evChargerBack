@@ -60,6 +60,8 @@ function mapOcpiSessionRow(
     endDateTime?: Date;
     createdAt?: Date;
     kwh?: number;
+    maxAllowedCost?: number;
+    maxAllowedEnergyKwh?: number;
     startSocPercent?: number;
     socPercent?: number;
     lastPowerW?: number;
@@ -101,6 +103,8 @@ function mapOcpiSessionRow(
     energyKwh: Number(kwh.toFixed(3)),
     cost,
     totalCost: cost,
+    maxAllowedCost: s.maxAllowedCost,
+    maxAllowedEnergyKwh: s.maxAllowedEnergyKwh,
     startSocPercent: s.startSocPercent,
     lastSocPercent: s.socPercent,
     lastPowerW: s.lastPowerW,

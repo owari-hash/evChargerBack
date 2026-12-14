@@ -296,6 +296,8 @@ interface RawOcpiSession {
   startDateTime?: Date;
   endDateTime?: Date;
   kwh?: number;
+  maxAllowedCost?: number;
+  maxAllowedEnergyKwh?: number;
   startSocPercent?: number;
   socPercent?: number;
   lastPowerW?: number;
@@ -350,6 +352,8 @@ function toDriverSession(
     startTimestamp: (s.startDateTime ?? s.createdAt ?? new Date()).toISOString(),
     stopTimestamp: status === 'Completed' ? s.endDateTime?.toISOString() : undefined,
     energyKwh: Number(kwh.toFixed(3)),
+    maxAllowedCost: s.maxAllowedCost,
+    maxAllowedEnergyKwh: s.maxAllowedEnergyKwh,
     lastPowerW: s.lastPowerW,
     lastSocPercent: s.socPercent,
     cost,
