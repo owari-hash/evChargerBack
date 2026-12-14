@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { RefundRequest } from '../../models/RefundRequest';
 import { credit, debit } from '../../services/wallet.service';
+import { store } from '../../driver/store';
+import { sendSms, templates } from '../../driver/notify';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
 import { notFound } from '../../lib/errors';
 
@@ -110,7 +112,7 @@ refundRequestsRouter.patch(
     if (!existing) throw notFound('Буцаалтын хүсэлт олдсонгүй');
 
     if (body.status === 'APPROVED' && existing.status !== 'APPROVED') {
-      await debit(
+      const movement = await debit(
         { ownerType: 'USER', ownerId: existing.userId },
         existing.amount,
         'ADJUSTMENT',
@@ -120,11 +122,36 @@ refundRequestsRouter.patch(
         },
         { allowNegative: false },
       );
+
+      if (!movement.duplicate) {
+        void (async () => {
+          try {
+            const phone =
+              existing.phone ||
+              (await store.findUserById(existing.userId).catch(() => null))?.phone;
+            if (phone) {
+              const fee = Math.floor(1000 + existing.amount * 0.02);
+              const netAmount = Math.max(0, existing.amount - fee);
+              await sendSms({
+                to: phone,
+                text: templates.refundSms(
+                  netAmount.toLocaleString('mn-MN'),
+                  existing.accountNumber,
+                  movement.balance.toLocaleString('mn-MN'),
+                  fee.toLocaleString('mn-MN'),
+                ),
+              });
+            }
+          } catch {
+            // SMS failure should not fail the refund approval response
+          }
+        })();
+      }
     } else if (existing.status === 'APPROVED' && body.status === 'REJECTED') {
       await credit(
         { ownerType: 'USER', ownerId: existing.userId },
         existing.amount,
-        'REFUND',
+        'ADJUSTMENT',
         {
           idempotencyKey: `refund-request-revert:${String(existing._id)}`,
           description: `Буцаалтын хүсэлт цуцлагдсан тул үлдэгдэл буцаан олгов`,

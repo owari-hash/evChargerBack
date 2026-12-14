@@ -71,9 +71,11 @@ export function refundSms(
   amount: string | number,
   accountNumber: string | undefined,
   uldegdel: string | number,
+  feeAmount?: string | number,
 ): string {
+  const feePart = feeAmount !== undefined ? ` (shimtgel ${feeAmount})` : '';
   if (accountNumber) {
-    return `Eplug butsaaltiin ${amount} dun ${accountNumber} toot dansand shiljuullee. uldegdel ${uldegdel}`;
+    return `butsaaltiin ${amount}${feePart} dun ${accountNumber} toot dansand shiljuullee. uldegdel ${uldegdel}`;
   }
-  return `Eplug butsaaltiin ${amount} dun dansand shiljuullee. uldegdel ${uldegdel}`;
+  return `butsaaltiin ${amount}${feePart} dun dansand shiljuullee. uldegdel ${uldegdel}`;
 }
