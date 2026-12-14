@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { RefundRequest } from '../../models/RefundRequest';
+import { credit, debit } from '../../services/wallet.service';
 import { asyncHandler, requireAuth, requireOperator, validate } from '../middleware';
 import { notFound } from '../../lib/errors';
 
@@ -105,6 +106,32 @@ refundRequestsRouter.patch(
   validate(patchSchema, 'body'),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof patchSchema>;
+    const existing = await RefundRequest.findById(req.params.id).lean();
+    if (!existing) throw notFound('Буцаалтын хүсэлт олдсонгүй');
+
+    if (body.status === 'APPROVED' && existing.status !== 'APPROVED') {
+      await debit(
+        { ownerType: 'USER', ownerId: existing.userId },
+        existing.amount,
+        'ADJUSTMENT',
+        {
+          idempotencyKey: `refund-request-approve:${String(existing._id)}`,
+          description: `Хэтэвчний үлдэгдэл буцаалт (${existing.bankName} · ${existing.accountNumber})`,
+        },
+        { allowNegative: false },
+      );
+    } else if (existing.status === 'APPROVED' && body.status === 'REJECTED') {
+      await credit(
+        { ownerType: 'USER', ownerId: existing.userId },
+        existing.amount,
+        'REFUND',
+        {
+          idempotencyKey: `refund-request-revert:${String(existing._id)}`,
+          description: `Буцаалтын хүсэлт цуцлагдсан тул үлдэгдэл буцаан олгов`,
+        },
+      );
+    }
+
     const updated = await RefundRequest.findByIdAndUpdate(
       req.params.id,
       {
