@@ -10,6 +10,7 @@ import { feedbackRoutes } from './routes/feedback';
 import { mapsRoutes } from './routes/maps';
 import { driverNotificationsRoutes } from './routes/notifications';
 import { paymentRoutes } from './routes/payments';
+import { refundRequestRoutes } from './routes/refunds';
 import { recordAccess } from '../services/analytics.service';
 
 /**
@@ -63,6 +64,7 @@ export function createDriverRouter(): Router {
   router.use('/notifications', driverNotificationsRoutes);
   router.use('/feedback', feedbackRoutes);
   router.use('/payments', paymentRoutes);
+  router.use('/refund-requests', refundRequestRoutes);
 
   router.use((_req, res) => {
     res.status(404).json({ error: 'Хүсэлт олдсонгүй' });

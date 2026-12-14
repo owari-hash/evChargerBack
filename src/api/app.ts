@@ -42,6 +42,7 @@ import { analyticsRouter } from './routes/analytics.routes';
 import { driversRouter } from './routes/drivers.routes';
 import { contactRouter } from './routes/contact.routes';
 import { feedbackAdminRouter } from './routes/feedback.routes';
+import { refundRequestsRouter } from './routes/refundRequests.routes';
 import { partnerRouter } from './routes/partner.routes';
 import { partnerMerchantsRouter } from './routes/partner-merchants.routes';
 import { powerMonitoringRouter } from './routes/powerMonitoring.routes';
@@ -196,6 +197,7 @@ export function createApp(): Express {
   api.use('/analytics', analyticsRouter);
   api.use('/contact', contactRouter);
   api.use('/feedback', feedbackAdminRouter);
+  api.use('/refund-requests', refundRequestsRouter);
   api.use('/partner', partnerRouter);
   api.use('/partner-merchants', partnerMerchantsRouter);
   api.use('/power-monitoring', powerMonitoringRouter);

@@ -29,6 +29,7 @@ const idTagSchema = new Schema(
     pendingEbarimt: {
       type: { type: String, enum: ['B2C_RECEIPT', 'B2B_RECEIPT'] },
       customerTin: { type: String },
+      customerRegNo: { type: String },
       customerName: { type: String },
       at: { type: Date },
     },

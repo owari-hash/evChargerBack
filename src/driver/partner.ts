@@ -354,7 +354,9 @@ function toDriverSession(
     // Under 0.01 kWh charger.mn closes the session as INVALID and bills nothing.
     plugError: s.status === 'INVALID' || undefined,
     stopReason: s.status === 'INVALID' ? 'EVDisconnected' : undefined,
-    ebarimt: s.ebarimt,
+    ebarimt: s.ebarimt
+      ? { ...s.ebarimt, customerTin: s.ebarimt.customerRegNo || s.ebarimt.customerTin }
+      : undefined,
   };
 }
 

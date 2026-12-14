@@ -13,6 +13,7 @@ import { itcEasyRegisterService } from './itc-easy-register.service';
 export interface IssueEBarimtOptions {
   type?: 'B2C_RECEIPT' | 'B2B_RECEIPT';
   customerTin?: string;
+  customerRegNo?: string;
   customerNo?: string;
 }
 
@@ -72,7 +73,7 @@ const BOGUS_EBARIMT_CODES = new Set([
  * Validates a taxpayer TIN or enterprise registration number against official
  * ebarimt.mn central tax database.
  */
-export async function verifyTaxpayer(tinOrRegNo: string): Promise<{ valid: boolean; name?: string; tin?: string; vatPayer?: boolean; error?: string }> {
+export async function verifyTaxpayer(tinOrRegNo: string): Promise<{ valid: boolean; name?: string; tin?: string; regNo?: string; vatPayer?: boolean; error?: string }> {
   const clean = tinOrRegNo.trim();
   if (!clean) return { valid: false, error: 'Татвар төлөгчийн дугаар хоосон байна' };
 
@@ -83,9 +84,10 @@ export async function verifyTaxpayer(tinOrRegNo: string): Promise<{ valid: boole
       headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
     });
     if (tinRes.ok) {
-      const data = (await tinRes.json().catch(() => null)) as { status?: number; data?: { found?: boolean; name?: string; vatPayer?: boolean } };
+      const data = (await tinRes.json().catch(() => null)) as { status?: number; data?: { found?: boolean; name?: string; vatPayer?: boolean; regNo?: string; regno?: string } };
       if (data?.status === 200 && (data.data?.found || data.data?.name)) {
-        return { valid: true, name: data.data.name, tin: clean, vatPayer: data.data.vatPayer };
+        const regNo = data.data.regNo || data.data.regno;
+        return { valid: true, name: data.data.name, tin: clean, regNo: regNo ? String(regNo) : undefined, vatPayer: data.data.vatPayer };
       }
     }
 
@@ -103,7 +105,7 @@ export async function verifyTaxpayer(tinOrRegNo: string): Promise<{ valid: boole
           headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
         }).catch(() => null);
         const nameData = nameRes && nameRes.ok ? ((await nameRes.json().catch(() => null)) as { data?: { name?: string; vatPayer?: boolean } }) : null;
-        return { valid: true, name: nameData?.data?.name, tin: resolvedTin, vatPayer: nameData?.data?.vatPayer };
+        return { valid: true, name: nameData?.data?.name, tin: resolvedTin, regNo: clean, vatPayer: nameData?.data?.vatPayer };
       }
     }
 
@@ -371,6 +373,31 @@ function receiptLines(tx: TransactionDoc, total: number, isVatPayer: boolean = t
   ];
 }
 
+async function resolveB2BTarget(options: IssueEBarimtOptions): Promise<{
+  isB2B: boolean;
+  resolvedTin?: string;
+  resolvedRegNo?: string;
+}> {
+  const isB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin) || Boolean(options.customerRegNo);
+  if (!isB2B) return { isB2B: false };
+
+  const rawB2BInput = (options.customerTin || options.customerRegNo)?.trim();
+  let resolvedTin = options.customerTin?.trim();
+  let resolvedRegNo = options.customerRegNo?.trim();
+  if (rawB2BInput) {
+    const verified = await verifyTaxpayer(rawB2BInput);
+    if (!verified.valid) {
+      throw badRequest(verified.error || 'Байгууллагын регистрийн дугаар хүчингүй байна');
+    }
+    resolvedTin = verified.tin || rawB2BInput;
+    resolvedRegNo =
+      resolvedRegNo ||
+      verified.regNo ||
+      (verified.tin && rawB2BInput !== verified.tin ? rawB2BInput : undefined);
+  }
+  return { isB2B: true, resolvedTin, resolvedRegNo };
+}
+
 /**
  * Shared PosAPI receipt issuance for both native OCPP transactions and OCPI partner sessions.
  */
@@ -404,23 +431,19 @@ async function issuePosReceipt(params: {
   // One receipt per sale. Once issued, a tax receipt is permanent and cannot be
   // switched or regenerated. If already issued with the same options, return null to keep existing.
   if (existing?.status === 'SUCCESS' && !isLocalOnlyReceipt(existing) && (existing.receiptId || existing.lottery)) {
-    const wantB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin);
-    const sameReceipt =
-      (existing.type === 'B2B_RECEIPT') === wantB2B &&
-      (!wantB2B || existing.customerTin === options.customerTin);
+    const wantB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin) || Boolean(options.customerRegNo);
+    const matchesExistingTarget =
+      !wantB2B ||
+      existing.customerTin === options.customerTin ||
+      (Boolean(options.customerRegNo) && existing.customerRegNo === options.customerRegNo) ||
+      (Boolean(options.customerTin) && existing.customerRegNo === options.customerTin);
+    const sameReceipt = (existing.type === 'B2B_RECEIPT') === wantB2B && matchesExistingTarget;
     if (sameReceipt) return null;
     throw badRequest('Энэ гүйлгээнд И-Баримт аль хэдийн олгогдсон тул өөрчлөх боломжгүй.');
   }
 
-  const isB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin);
+  const { isB2B, resolvedTin, resolvedRegNo } = await resolveB2BTarget(options);
   const receiptType: 'B2C_RECEIPT' | 'B2B_RECEIPT' = isB2B ? 'B2B_RECEIPT' : 'B2C_RECEIPT';
-
-  if (isB2B && options.customerTin) {
-    const verified = await verifyTaxpayer(options.customerTin);
-    if (!verified.valid) {
-      throw badRequest(verified.error || 'Байгууллагын регистрийн дугаар хүчингүй байна');
-    }
-  }
 
   const merchantTin = activeMerchant.merchantTin;
   const totalVAT = isVatPayer ? Math.round(lines.reduce((sum, l) => sum + l.vat, 0) * 100) / 100 : 0;
@@ -446,14 +469,14 @@ async function issuePosReceipt(params: {
   }
 
   const payloadCustomerNo = isB2B
-    ? (options.customerTin || options.customerNo)
+    ? (resolvedTin || options.customerNo)
     : (resolvedCustomerNo || undefined);
 
   const payload = {
     type: receiptType,
     merchantTin,
     customerNo: payloadCustomerNo,
-    customerTin: isB2B ? options.customerTin : undefined,
+    customerTin: isB2B ? resolvedTin : undefined,
     districtCode,
     branchNo: '001',
     posNo: '0001',
@@ -504,7 +527,8 @@ async function issuePosReceipt(params: {
       lottery,
       merchantTin,
       customerNo: payload.customerNo,
-      customerTin: isB2B ? options.customerTin : undefined,
+      customerTin: isB2B ? resolvedTin : undefined,
+      customerRegNo: isB2B ? resolvedRegNo : undefined,
       totalAmount: finalAmount,
       totalVAT,
       status: 'SUCCESS' as const,
@@ -648,7 +672,7 @@ export async function issueEBarimtForPayment(
     throw new Error('Payment not found');
   }
 
-  const isB2B = options.type === 'B2B_RECEIPT' || Boolean(options.customerTin);
+  const { isB2B, resolvedTin, resolvedRegNo } = await resolveB2BTarget(options);
   const receiptType: 'B2C_RECEIPT' | 'B2B_RECEIPT' = isB2B ? 'B2B_RECEIPT' : 'B2C_RECEIPT';
 
   const activeMerchant = await getActiveEbarimtMerchant();
@@ -686,14 +710,14 @@ export async function issueEBarimtForPayment(
   }
 
   const payloadCustomerNo = isB2B
-    ? (options.customerTin || options.customerNo)
+    ? (resolvedTin || options.customerNo)
     : (resolvedCustomerNo || undefined);
 
   const payload = {
     type: receiptType,
     merchantTin,
     customerNo: payloadCustomerNo,
-    customerTin: isB2B ? options.customerTin : undefined,
+    customerTin: isB2B ? resolvedTin : undefined,
     districtCode,
     branchNo: '001',
     posNo: '0001',
@@ -745,7 +769,8 @@ export async function issueEBarimtForPayment(
       lottery,
       merchantTin,
       customerNo: payload.customerNo,
-      customerTin: isB2B ? options.customerTin : undefined,
+      customerTin: isB2B ? resolvedTin : undefined,
+      customerRegNo: isB2B ? resolvedRegNo : undefined,
       totalAmount: finalAmount,
       totalVAT,
       status: 'SUCCESS' as const,

@@ -568,7 +568,7 @@ interface RawTransaction {
   lastSocPercent?: number;
   stopReason?: string | null;
   ebarimt?: unknown;
-  ebarimtRequest?: { type?: 'B2C_RECEIPT' | 'B2B_RECEIPT'; customerTin?: string; customerName?: string };
+  ebarimtRequest?: { type?: 'B2C_RECEIPT' | 'B2B_RECEIPT'; customerTin?: string; customerRegNo?: string; customerName?: string };
   /** Station's flat rate at start; the blended rate once billed. */
   tariffPerKwh?: number;
   /** The station's time-of-day zones as they were when the session started. */
@@ -600,6 +600,7 @@ function sessionTariff(tx: RawTransaction): { tariffPerKwh?: number; tariffZoneN
 }
 
 function toSession(tx: RawTransaction): ChargingSession {
+  const rawEbarimt = tx.ebarimt as (EBarimtData & { customerRegNo?: string }) | undefined;
   return {
     ...sessionTariff(tx),
     transactionId: tx._id,
@@ -621,11 +622,17 @@ function toSession(tx: RawTransaction): ChargingSession {
     stopReason: tx.stopReason ?? undefined,
     plugError: hadPlugError(tx) || undefined,
     stationFault: sessionFault(tx) ?? undefined,
-    ebarimt: tx.ebarimt as EBarimtData | undefined,
+    ebarimt: rawEbarimt
+      ? {
+          ...rawEbarimt,
+          customerTin: rawEbarimt.customerRegNo || rawEbarimt.customerTin,
+        }
+      : undefined,
     ebarimtRequest: tx.ebarimtRequest?.type
       ? {
           type: tx.ebarimtRequest.type,
-          customerTin: tx.ebarimtRequest.customerTin || undefined,
+          customerTin: tx.ebarimtRequest.customerRegNo || tx.ebarimtRequest.customerTin || undefined,
+          customerRegNo: tx.ebarimtRequest.customerRegNo || undefined,
           customerName: tx.ebarimtRequest.customerName || undefined,
         }
       : undefined,
@@ -949,6 +956,7 @@ async function startable(
 export interface EbarimtChoice {
   type: 'B2C_RECEIPT' | 'B2B_RECEIPT';
   customerTin?: string;
+  customerRegNo?: string;
   customerName?: string;
 }
 
@@ -1017,6 +1025,7 @@ export async function remoteStart(
             pendingEbarimt: {
               type: ebarimt.type,
               customerTin: ebarimt.type === 'B2B_RECEIPT' ? ebarimt.customerTin : undefined,
+              customerRegNo: ebarimt.type === 'B2B_RECEIPT' ? ebarimt.customerRegNo : undefined,
               customerName: ebarimt.type === 'B2B_RECEIPT' ? ebarimt.customerName : undefined,
               at: new Date(),
             },
@@ -1077,7 +1086,7 @@ export async function remoteStop(transactionId: number, issuedBy: string): Promi
 
 export async function requestEBarimt(
   transactionId: number,
-  options: { type?: 'B2C_RECEIPT' | 'B2B_RECEIPT'; customerTin?: string; customerNo?: string },
+  options: { type?: 'B2C_RECEIPT' | 'B2B_RECEIPT'; customerTin?: string; customerRegNo?: string; customerNo?: string },
 ): Promise<ChargingSession> {
   if (isPartnerTxId(transactionId)) {
     await issueEBarimtForPartnerSession(transactionId, options);

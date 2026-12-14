@@ -136,6 +136,7 @@ const transactionSchema = new Schema(
     ebarimtRequest: {
       type: { type: String, enum: ['B2C_RECEIPT', 'B2B_RECEIPT'] },
       customerTin: { type: String },
+      customerRegNo: { type: String },
       customerName: { type: String },
       requestedAt: { type: Date },
     },
@@ -148,6 +149,7 @@ const transactionSchema = new Schema(
       merchantTin: { type: String },
       customerNo: { type: String },
       customerTin: { type: String },
+      customerRegNo: { type: String },
       totalAmount: { type: Number },
       totalVAT: { type: Number },
       status: { type: String, enum: ['SUCCESS', 'FAILED', 'PENDING', 'REFUNDED'] },

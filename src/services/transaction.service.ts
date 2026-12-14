@@ -501,6 +501,7 @@ async function takePendingEbarimt(idTag: string) {
   return {
     type: pending.type,
     customerTin: pending.customerTin ?? undefined,
+    customerRegNo: pending.customerRegNo ?? undefined,
     customerName: pending.customerName ?? undefined,
     requestedAt: new Date(),
   };
@@ -518,6 +519,7 @@ function autoIssueEbarimt(tx: TransactionDoc): void {
   void issueEBarimtForTransaction(tx._id, {
     type: request.type,
     customerTin: request.type === 'B2B_RECEIPT' ? request.customerTin ?? undefined : undefined,
+    customerRegNo: request.type === 'B2B_RECEIPT' ? request.customerRegNo ?? undefined : undefined,
   }).catch((err: unknown) =>
     logger.warn(
       { txId: tx._id, err: (err as Error).message },

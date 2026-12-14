@@ -279,6 +279,7 @@ const startSchema = z.object({
     .object({
       type: z.enum(['B2C_RECEIPT', 'B2B_RECEIPT']),
       customerTin: z.string().trim().max(20).optional(),
+      customerRegNo: z.string().trim().max(20).optional(),
     })
     .optional(),
 });
@@ -318,15 +319,25 @@ stationRoutes.post(
     let ebarimt: EbarimtChoice | undefined;
     const choice = parsed.data.ebarimt;
     if (choice?.type === 'B2B_RECEIPT') {
-      const tin = choice.customerTin?.trim();
-      if (!tin || tin.length < 5) {
+      const rawInput = (choice.customerRegNo || choice.customerTin)?.trim();
+      if (!rawInput || rawInput.length < 5) {
         throw badRequest('Байгууллагын регистрийн дугаарыг зөв оруулна уу');
       }
-      const verified = await verifyTaxpayer(tin);
+      const verified = await verifyTaxpayer(rawInput);
       if (!verified.valid) {
         throw badRequest(verified.error || 'Байгууллагын регистрийн дугаар хүчингүй байна');
       }
-      ebarimt = { type: 'B2B_RECEIPT', customerTin: verified.tin || tin, customerName: verified.name };
+      const resolvedTin = verified.tin || rawInput;
+      const resolvedRegNo =
+        choice.customerRegNo?.trim() ||
+        verified.regNo ||
+        (verified.tin && rawInput !== verified.tin ? rawInput : undefined);
+      ebarimt = {
+        type: 'B2B_RECEIPT',
+        customerTin: resolvedTin,
+        customerRegNo: resolvedRegNo,
+        customerName: verified.name,
+      };
     } else if (choice) {
       ebarimt = { type: 'B2C_RECEIPT' };
     }
@@ -347,7 +358,16 @@ sessionRoutes.get(
     const code = req.params.code?.trim();
     if (!code) throw badRequest('Байгууллагын регистрийн дугаараа оруулна уу');
     const result = await verifyTaxpayer(code);
-    return { ok: true, result };
+    return {
+      ok: true,
+      result: {
+        ...result,
+        // Keep `tin` as the company register when available so existing clients
+        // don't replace the register with the 11-digit TIN in UI or local storage.
+        tin: result.regNo || result.tin,
+        taxpayerTin: result.tin,
+      },
+    };
   }),
 );
 
@@ -419,6 +439,7 @@ sessionRoutes.post(
 const ebarimtSchema = z.object({
   type: z.enum(['B2C_RECEIPT', 'B2B_RECEIPT']).default('B2C_RECEIPT'),
   customerTin: z.string().optional(),
+  customerRegNo: z.string().optional(),
   customerNo: z.string().optional(),
 });
 
@@ -439,8 +460,9 @@ sessionRoutes.post(
     const parsed = ebarimtSchema.safeParse(req.body ?? {});
     if (!parsed.success) throw badRequest('Тэмдэглэсэн талбаруудаа шалгана уу');
 
-    const { type, customerTin, customerNo } = parsed.data;
-    if (type === 'B2B_RECEIPT' && (!customerTin || customerTin.trim().length < 5)) {
+    const { type, customerTin, customerRegNo, customerNo } = parsed.data;
+    const rawB2B = (customerRegNo || customerTin)?.trim();
+    if (type === 'B2B_RECEIPT' && (!rawB2B || rawB2B.length < 5)) {
       throw badRequest('Байгууллагын регистрийн дугаарыг зөв оруулна уу');
     }
 
@@ -450,7 +472,8 @@ sessionRoutes.post(
 
     const session = await requestEBarimt(transactionId, {
       type,
-      customerTin: customerTin?.trim(),
+      customerTin: customerTin?.trim() || rawB2B,
+      customerRegNo: customerRegNo?.trim(),
       customerNo: resolvedCustomerNo,
     });
     return { session };

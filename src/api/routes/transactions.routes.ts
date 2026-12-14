@@ -487,6 +487,7 @@ transactionsRouter.post(
 const ebarimtSchema = z.object({
   type: z.enum(['B2C_RECEIPT', 'B2B_RECEIPT']).optional(),
   customerTin: z.string().optional(),
+  customerRegNo: z.string().optional(),
   customerNo: z.string().optional(),
 });
 

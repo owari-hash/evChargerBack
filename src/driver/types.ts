@@ -106,6 +106,7 @@ export interface EBarimtData {
   merchantTin?: string;
   customerNo?: string;
   customerTin?: string;
+  customerRegNo?: string;
   totalAmount: number;
   totalVAT: number;
   status: 'SUCCESS' | 'FAILED' | 'PENDING' | 'REFUNDED';
@@ -168,6 +169,7 @@ export interface ChargingSession {
   ebarimtRequest?: {
     type: 'B2C_RECEIPT' | 'B2B_RECEIPT';
     customerTin?: string;
+    customerRegNo?: string;
     customerName?: string;
   };
 }
