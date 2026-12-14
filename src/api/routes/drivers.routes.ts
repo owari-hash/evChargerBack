@@ -5,6 +5,9 @@ import { DriverUser, getPhoneVariants, type DriverUserDoc } from '../../driver/s
 import { ChargePoint } from '../../models/ChargePoint';
 import { IdTag } from '../../models/IdTag';
 import { Transaction } from '../../models/Transaction';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { OcpiSession } from '../../models/OcpiSession';
+import { ocpiDriverTxId } from '../../services/ocpi.service';
 import { Wallet, WalletEntry, type WalletDoc } from '../../models/Wallet';
 import { Payment } from '../../models/Payment';
 import { r2, reconcileLedger, signedAmount } from '../../services/driver-statement.service';
@@ -103,21 +106,37 @@ driversRouter.get(
       }
     }
 
-    // Aggregate sessions for driver tags
+    // Aggregate sessions for driver tags (native OCPP + OCPI partner sessions)
     const allKnownTags = Array.from(new Set(tags.map((t) => t._id)));
-    const txAgg = await Transaction.aggregate([
-      { $match: { idTag: { $in: allKnownTags } } },
-      {
-        $group: {
-          _id: '$idTag',
-          count: { $sum: 1 },
-          energyWh: { $sum: '$energyWh' },
+    const [txAgg, ocpiAgg] = await Promise.all([
+      Transaction.aggregate([
+        { $match: { idTag: { $in: allKnownTags } } },
+        {
+          $group: {
+            _id: '$idTag',
+            count: { $sum: 1 },
+            energyWh: { $sum: '$energyWh' },
+          },
         },
-      },
+      ]),
+      OcpiSession.aggregate([
+        { $match: { 'cdrToken.uid': { $in: allKnownTags } } },
+        {
+          $group: {
+            _id: '$cdrToken.uid',
+            count: { $sum: 1 },
+            energyWh: { $sum: { $multiply: [{ $ifNull: ['$kwh', 0] }, 1000] } },
+          },
+        },
+      ]),
     ]);
     const txMap = new Map<string, { count: number; energyWh: number }>();
-    for (const item of txAgg) {
-      txMap.set(item._id, { count: item.count, energyWh: item.energyWh });
+    for (const item of [...txAgg, ...ocpiAgg]) {
+      const prev = txMap.get(item._id) ?? { count: 0, energyWh: 0 };
+      txMap.set(item._id, {
+        count: prev.count + (item.count ?? 0),
+        energyWh: prev.energyWh + (item.energyWh ?? 0),
+      });
     }
 
     const data = docs.map((d) => {
@@ -151,16 +170,17 @@ driversRouter.get(
       };
     });
 
-    const [walletAgg, txTotalAgg] = await Promise.all([
+    const [walletAgg, txTotalAgg, ocpiTotalAgg] = await Promise.all([
       Wallet.aggregate([
         { $match: { ownerType: 'USER' } },
         { $group: { _id: null, totalBalance: { $sum: '$balance' } } },
       ]),
       Transaction.countDocuments(),
+      OcpiSession.countDocuments(),
     ]);
 
     const overallBalance = walletAgg[0]?.totalBalance ?? 0;
-    const overallSessions = txTotalAgg;
+    const overallSessions = txTotalAgg + ocpiTotalAgg;
 
     res.json({
       data,
@@ -211,35 +231,112 @@ driversRouter.get(
 
     const tagIds = Array.from(new Set([...rfidCards.map((c) => c._id), ...(driver.idTag ? [driver.idTag] : [])]));
 
-    // Fetch driver's recent charging sessions
+    // Fetch driver's recent charging sessions (native OCPP + OCPI partner sessions)
+    const isClientScoped = Boolean((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId);
     const txMatch: Record<string, unknown> = { idTag: { $in: tagIds } };
-    if ((req.user?.role === 'CLIENT' || req.user?.clientId) && req.user.clientId) {
+    if (isClientScoped && req.user?.clientId) {
       txMatch.clientId = new Types.ObjectId(req.user.clientId);
     }
-    const recentSessions = await Transaction.find(txMatch)
-      .populate('chargePointId', 'name cpId address')
-      .sort({ startTimestamp: -1 })
-      .limit(30)
-      .lean();
 
-    // Calculate all-time totals
-    const agg = await Transaction.aggregate([
-      { $match: txMatch },
-      {
-        $group: {
-          _id: null,
-          totalSessions: { $sum: 1 },
-          totalEnergyWh: { $sum: '$energyWh' },
-          totalCost: { $sum: '$cost' },
+    const [recentNative, agg, recentOcpi, ocpiAgg] = await Promise.all([
+      Transaction.find(txMatch)
+        .populate('chargePointId', 'name cpId address')
+        .sort({ startTimestamp: -1 })
+        .limit(30)
+        .lean(),
+      Transaction.aggregate([
+        { $match: txMatch },
+        {
+          $group: {
+            _id: null,
+            totalSessions: { $sum: 1 },
+            totalEnergyWh: { $sum: '$energyWh' },
+            totalCost: { $sum: '$cost' },
+          },
         },
-      },
+      ]),
+      isClientScoped
+        ? Promise.resolve([])
+        : OcpiSession.find({ 'cdrToken.uid': { $in: tagIds } })
+            .sort({ startDateTime: -1, createdAt: -1 })
+            .limit(30)
+            .lean(),
+      isClientScoped
+        ? Promise.resolve([])
+        : OcpiSession.aggregate([
+            { $match: { 'cdrToken.uid': { $in: tagIds } } },
+            {
+              $group: {
+                _id: null,
+                totalSessions: { $sum: 1 },
+                totalEnergyWh: { $sum: { $multiply: [{ $ifNull: ['$kwh', 0] }, 1000] } },
+                totalCost: { $sum: { $ifNull: ['$totalCost.incl_vat', 0] } },
+              },
+            },
+          ]),
     ]);
 
+    const ocpiLocIds = Array.from(
+      new Set(recentOcpi.map((s: any) => s.locationId).filter(Boolean)),
+    ) as string[];
+    const ocpiLocs = ocpiLocIds.length
+      ? await OcpiLocation.find({ locationId: { $in: ocpiLocIds } })
+          .select('locationId name customName evses')
+          .lean()
+      : [];
+    const locMap = new Map<string, { name?: string; customName?: string; evses?: Array<{ uid?: string }> }>();
+    for (const loc of ocpiLocs as any[]) {
+      locMap.set(loc.locationId, loc);
+    }
+
+    const mappedNative = recentNative.map((s: any) => ({
+      id: s._id,
+      stationName: s.chargePointId?.name ?? s.chargePointId?.cpId ?? 'Станц',
+      connectorId: s.connectorId,
+      idTag: s.idTag,
+      status: s.status,
+      startTimestamp: s.startTimestamp,
+      stopTimestamp: s.stopTimestamp,
+      energyWh: s.energyWh ?? 0,
+      energyKwh: Number((((s.energyWh ?? 0) as number) / 1000).toFixed(2)),
+      cost: s.cost ?? 0,
+    }));
+
+    const mappedOcpi = recentOcpi.map((s: any) => {
+      const loc = s.locationId ? locMap.get(s.locationId) : undefined;
+      const stationLabel = loc?.customName?.trim() || loc?.name || s.locationId || 'charger.mn';
+      const evseIdx = loc?.evses?.findIndex((e) => e?.uid === s.evseUid) ?? -1;
+      const kwh = Number(s.kwh ?? 0);
+      const energyWh = Math.round(kwh * 1000);
+      const isActive = s.status === 'ACTIVE' || s.status === 'PENDING' || s.status === 'RESERVATION';
+      return {
+        id: s.driverTxId ?? ocpiDriverTxId(s.sessionId),
+        stationName: `${stationLabel} (charger.mn)`,
+        connectorId: evseIdx >= 0 ? evseIdx + 1 : 1,
+        idTag: s.cdrToken?.uid ?? '',
+        status: isActive ? 'Active' : 'Completed',
+        startTimestamp: s.startDateTime ?? s.createdAt ?? new Date(),
+        stopTimestamp: !isActive ? s.endDateTime : undefined,
+        energyWh,
+        energyKwh: Number(kwh.toFixed(2)),
+        cost: s.totalCost?.incl_vat != null ? Math.round(s.totalCost.incl_vat) : 0,
+        isOcpi: true,
+      };
+    });
+
+    const recentSessions = [...mappedNative, ...mappedOcpi]
+      .sort((a, b) => new Date(b.startTimestamp).getTime() - new Date(a.startTimestamp).getTime())
+      .slice(0, 30);
+
+    const totalSessions = (agg[0]?.totalSessions ?? 0) + (ocpiAgg[0]?.totalSessions ?? 0);
+    const totalEnergyWh = Math.round((agg[0]?.totalEnergyWh ?? 0) + (ocpiAgg[0]?.totalEnergyWh ?? 0));
+    const totalCost = Math.round((agg[0]?.totalCost ?? 0) + (ocpiAgg[0]?.totalCost ?? 0));
+
     const stats = {
-      totalSessions: agg[0]?.totalSessions ?? 0,
-      totalEnergyWh: agg[0]?.totalEnergyWh ?? 0,
-      totalEnergyKwh: Number((((agg[0]?.totalEnergyWh ?? 0) as number) / 1000).toFixed(2)),
-      totalCost: agg[0]?.totalCost ?? 0,
+      totalSessions,
+      totalEnergyWh,
+      totalEnergyKwh: Number((totalEnergyWh / 1000).toFixed(2)),
+      totalCost,
     };
 
     res.json({
@@ -279,18 +376,7 @@ driversRouter.get(
         createdAt: c.createdAt,
       })),
       stats,
-      recentSessions: recentSessions.map((s: any) => ({
-        id: s._id,
-        stationName: s.chargePointId?.name ?? s.chargePointId?.cpId ?? 'Станц',
-        connectorId: s.connectorId,
-        idTag: s.idTag,
-        status: s.status,
-        startTimestamp: s.startTimestamp,
-        stopTimestamp: s.stopTimestamp,
-        energyWh: s.energyWh ?? 0,
-        energyKwh: Number((((s.energyWh ?? 0) as number) / 1000).toFixed(2)),
-        cost: s.cost ?? 0,
-      })),
+      recentSessions,
     });
   }),
 );
