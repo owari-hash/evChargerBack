@@ -12,6 +12,7 @@ import { bus } from '../realtime/events';
 import { IdTag } from '../models/IdTag';
 import { sendSms, templates } from '../driver/notify';
 import { authorizeIdTag, canStopTransaction } from './authorization.service';
+import { findAuthorizedOcpiCpoToken, takePendingOcpiCpoStart } from './ocpiCpo.service';
 import { storeMeterValues } from './meter.service';
 import { applySessionCost, capCostToBalance, feePercentForStation } from './pricing.service';
 import {
@@ -156,25 +157,33 @@ export async function startTransaction(
     idTagInfo.status === 'Accepted' ? await takePendingEbarimt(input.idTag) : undefined;
   const partnerStart =
     idTagInfo.status === 'Accepted' ? takePendingPartnerStart(input.idTag) : undefined;
+  const ocpiCpoStart =
+    idTagInfo.status === 'Accepted' && !partnerStart
+      ? takePendingOcpiCpoStart(input.idTag) ??
+        (await findAuthorizedOcpiCpoToken(input.idTag, input.chargePointId)) ??
+        undefined
+      : undefined;
 
   let maxAllowedCost: number | undefined;
   let maxAllowedEnergyKwh: number | undefined;
 
-  try {
-    const isInternal = await isInternalTag(input.idTag);
-    const owner = await resolveWalletOwnerForIdTag(input.idTag);
-    if (!isInternal && owner && owner.ownerType !== 'CLIENT') {
-      const balance = await balanceOf(owner);
-      if (balance > 0) {
-        maxAllowedCost = balance;
-        const tariff = cp?.tariffPerKwh ?? 1000;
-        if (tariff > 0) {
-          maxAllowedEnergyKwh = Math.floor((balance / tariff) * 1000) / 1000;
+  if (!ocpiCpoStart) {
+    try {
+      const isInternal = await isInternalTag(input.idTag);
+      const owner = await resolveWalletOwnerForIdTag(input.idTag);
+      if (!isInternal && owner && owner.ownerType !== 'CLIENT') {
+        const balance = await balanceOf(owner);
+        if (balance > 0) {
+          maxAllowedCost = balance;
+          const tariff = cp?.tariffPerKwh ?? 1000;
+          if (tariff > 0) {
+            maxAllowedEnergyKwh = Math.floor((balance / tariff) * 1000) / 1000;
+          }
         }
       }
+    } catch (err) {
+      logger.warn({ err, idTag: input.idTag }, 'could not resolve initial wallet limit for startTransaction');
     }
-  } catch (err) {
-    logger.warn({ err, idTag: input.idTag }, 'could not resolve initial wallet limit for startTransaction');
   }
 
   await Transaction.create({
@@ -197,6 +206,21 @@ export async function startTransaction(
     clientId: cp?.clientId ?? null,
     maxAllowedCost,
     maxAllowedEnergyKwh,
+    ...(ocpiCpoStart
+      ? {
+          ocpiCpo: {
+            partnerCode: ocpiCpoStart.partnerCode,
+            countryCode: ocpiCpoStart.countryCode,
+            partyId: ocpiCpoStart.partyId,
+            tokenUid: ocpiCpoStart.tokenUid,
+            tokenType: ocpiCpoStart.tokenType,
+            contractId: ocpiCpoStart.contractId,
+            authorizationReference: ocpiCpoStart.authorizationReference,
+            authMethod: ocpiCpoStart.authMethod,
+          },
+          startedRemotely: ocpiCpoStart.authMethod === 'COMMAND',
+        }
+      : {}),
     ...(partnerStart
       ? {
           partnerMerchantId: partnerStart.partnerMerchantId,
@@ -369,7 +393,9 @@ export async function stopTransaction(
         : input.reason ?? null;
     tx.stopIdTag = input.idTag;
     applySessionCost(tx);
-    await enforcePrepaidBalanceCap(tx);
+    if (!tx.ocpiCpo?.partnerCode) {
+      await enforcePrepaidBalanceCap(tx);
+    }
 
     // ChargeX / Partner limit enforcement: if stopped at stop_price, cap final bill
     // to stop_price and record real overrun in priceAdjusted.
@@ -446,10 +472,9 @@ export async function stopTransaction(
       timestamp: input.timestamp,
     });
 
-    // Bill the prepaid wallet behind the tag. Never throws — the charge point is
-    // waiting on this StopTransaction, and a billing problem is ours to fix, not
-    // a reason to leave the connector stuck.
-    if (tx.cost && tx.cost > 0) {
+    // Bill the prepaid wallet behind the tag (skipped for OCPI CPO roaming sessions,
+    // which settle commercially via CDRs).
+    if (!tx.ocpiCpo?.partnerCode && tx.cost && tx.cost > 0) {
       await chargeSessionToWallet({
         transactionId: tx._id,
         idTag: tx.idTag,
@@ -464,7 +489,9 @@ export async function stopTransaction(
     }
 
     // Notify the driver via SMS for session end
-    void sendSessionStopSms(tx);
+    if (!tx.ocpiCpo?.partnerCode) {
+      void sendSessionStopSms(tx);
+    }
   } else if (tx.status === 'Completed' && tx.closedByCsms) {
     await resettleClosedTransaction(tx._id, input);
   }

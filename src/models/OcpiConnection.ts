@@ -4,11 +4,18 @@ const ocpiConnectionSchema = new Schema(
   {
     code: { type: String, required: true, unique: true, default: 'charger_mn' },
     name: { type: String, required: true, default: 'charger.mn' },
+    /**
+     * EMSP = Eplug acts as eMSP consuming an external CPO (e.g. charger.mn).
+     * CPO  = Eplug acts as CPO exposing its own stations to an external eMSP partner.
+     */
+    role: { type: String, enum: ['EMSP', 'CPO'], default: 'EMSP', index: true },
     cpoCountryCode: { type: String, required: true, default: 'MN' },
     cpoPartyId: { type: String, required: true, default: 'CHR' },
     emspCountryCode: { type: String, required: true, default: 'MN' },
     emspPartyId: { type: String, required: true, default: 'EPL' },
     versionsUrl: { type: String, required: true, default: 'https://ev.charger.mn/ocpi/versions' },
+    /** Optional station whitelist for CPO-role partners (empty = all public ChargePoints). */
+    allowedChargePointIds: { type: [Schema.Types.ObjectId], ref: 'ChargePoint', default: [] },
     /** One-time registration token (Token A), cleared once handshake completes. */
     tokenA: { type: String, select: false },
     /** Token CPO uses to call our eMSP endpoints. */

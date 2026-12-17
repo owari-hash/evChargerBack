@@ -5,6 +5,7 @@ import { IdTag } from '../models/IdTag';
 import { Transaction } from '../models/Transaction';
 import type { AuthorizationStatus } from '../models/enums';
 import type { IdTagInfo } from '../ocpp/schemas/common';
+import { findAuthorizedOcpiCpoToken, hasPendingOcpiCpoStart } from './ocpiCpo.service';
 import { hasBalanceToStart } from './wallet.service';
 
 export interface AuthorizeOptions {
@@ -33,6 +34,13 @@ export async function authorizeIdTag(
   const tag = await IdTag.findById(idTag).lean();
 
   if (!tag) {
+    if (hasPendingOcpiCpoStart(idTag)) {
+      return { status: 'Accepted' };
+    }
+    const ocpiToken = await findAuthorizedOcpiCpoToken(idTag, opts.chargePointId);
+    if (ocpiToken) {
+      return { status: 'Accepted' };
+    }
     return { status: 'Invalid' };
   }
 

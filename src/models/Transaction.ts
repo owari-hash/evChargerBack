@@ -168,6 +168,18 @@ const transactionSchema = new Schema(
         at: { type: Date },
       },
     },
+
+    /** Set when this session was initiated by an external eMSP over OCPI 2.2.1 CPO. */
+    ocpiCpo: {
+      partnerCode: { type: String, index: true },
+      countryCode: { type: String },
+      partyId: { type: String },
+      tokenUid: { type: String },
+      tokenType: { type: String },
+      contractId: { type: String },
+      authorizationReference: { type: String },
+      authMethod: { type: String },
+    },
   },
   {
     timestamps: true,

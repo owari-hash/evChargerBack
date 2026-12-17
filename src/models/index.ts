@@ -36,6 +36,7 @@ export * from './FacebookConfig';
 export * from './FacebookPost';
 export * from './FacebookInteraction';
 export * from './OcpiConnection';
+export * from './OcpiCpoToken';
 export * from './OcpiLocation';
 export * from './OcpiTariff';
 export * from './OcpiSession';

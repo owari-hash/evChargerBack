@@ -1,13 +1,16 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env';
-import { notFound } from '../../lib/errors';
+import { conflict, notFound } from '../../lib/errors';
 import {
   OcpiCdr,
   OcpiCommand,
+  OcpiConnection,
   OcpiLocation,
   OcpiSession,
   OcpiTariff,
+  Transaction,
 } from '../../models';
 import {
   CHARGER_MN_CODE,
@@ -284,5 +287,137 @@ ocpiAdminRouter.post(
   asyncHandler(async (req, res) => {
     const result = await pushOcpiToken(req.body);
     res.json({ result });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// OCPI CPO Partners (outgoing stations to external eMSP companies)
+// ---------------------------------------------------------------------------
+
+ocpiAdminRouter.get(
+  '/cpo/partners',
+  asyncHandler(async (_req, res) => {
+    const partners = await OcpiConnection.find({ role: 'CPO' }).sort({ createdAt: -1 }).lean();
+    const codes = partners.map((p) => p.code);
+    const sessionAgg = codes.length > 0
+      ? await Transaction.aggregate([
+          { $match: { 'ocpiCpo.partnerCode': { $in: codes } } },
+          {
+            $group: {
+              _id: '$ocpiCpo.partnerCode',
+              sessions: { $sum: 1 },
+              active: { $sum: { $cond: [{ $eq: ['$status', 'Active'] }, 1, 0] } },
+              energyWh: { $sum: { $ifNull: ['$energyWh', 0] } },
+              revenue: { $sum: { $ifNull: ['$cost', 0] } },
+            },
+          },
+        ])
+      : [];
+    const statsMap = new Map(sessionAgg.map((s) => [String(s._id), s]));
+
+    res.json({
+      publicVersionsUrl: ocpiPublicVersionsUrl(),
+      cpoCountryCode: 'MN',
+      cpoPartyId: 'EPL',
+      partners: partners.map((p) => {
+        const st = statsMap.get(p.code);
+        return {
+          ...p,
+          id: String(p._id),
+          allowedChargePointIds: (p.allowedChargePointIds ?? []).map((id) => String(id)),
+          stats: {
+            sessions: st?.sessions ?? 0,
+            active: st?.active ?? 0,
+            energyKwh: Number(((st?.energyWh ?? 0) / 1000).toFixed(2)),
+            revenue: Math.round(st?.revenue ?? 0),
+          },
+        };
+      }),
+    });
+  }),
+);
+
+const createCpoPartnerSchema = z.object({
+  name: z.string().trim().min(1),
+  code: z.string().trim().min(2).max(40).regex(/^[a-z0-9_-]+$/i, 'Code must be alphanumeric/_/-'),
+  emspCountryCode: z.string().trim().length(2).default('MN'),
+  emspPartyId: z.string().trim().length(3),
+  allowedChargePointIds: z.array(z.string()).optional().default([]),
+});
+
+ocpiAdminRouter.post(
+  '/cpo/partners',
+  requireAdmin,
+  validate(createCpoPartnerSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof createCpoPartnerSchema>;
+    const code = body.code.toLowerCase();
+    if (await OcpiConnection.exists({ code })) {
+      throw conflict(`Partner code "${code}" already exists`);
+    }
+    const tokenA = crypto.randomBytes(24).toString('base64url');
+    const doc = await OcpiConnection.create({
+      code,
+      name: body.name,
+      role: 'CPO',
+      cpoCountryCode: 'MN',
+      cpoPartyId: 'EPL',
+      emspCountryCode: body.emspCountryCode.toUpperCase(),
+      emspPartyId: body.emspPartyId.toUpperCase(),
+      versionsUrl: 'pending://handshake',
+      allowedChargePointIds: body.allowedChargePointIds,
+      tokenA,
+      status: 'PENDING',
+    });
+
+    res.status(201).json({
+      partner: doc.toJSON(),
+      tokenA,
+      publicVersionsUrl: ocpiPublicVersionsUrl(),
+    });
+  }),
+);
+
+const updateCpoPartnerSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  allowedChargePointIds: z.array(z.string()).optional(),
+  regenerateTokenA: z.boolean().optional(),
+});
+
+ocpiAdminRouter.patch(
+  '/cpo/partners/:id',
+  requireAdmin,
+  validate(updateCpoPartnerSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof updateCpoPartnerSchema>;
+    const doc = await OcpiConnection.findOne({ _id: req.params.id, role: 'CPO' });
+    if (!doc) throw notFound('OCPI CPO partner not found');
+
+    if (body.name !== undefined) doc.name = body.name;
+    if (body.allowedChargePointIds !== undefined) {
+      doc.allowedChargePointIds = body.allowedChargePointIds as any;
+    }
+    let tokenA: string | undefined;
+    if (body.regenerateTokenA) {
+      tokenA = crypto.randomBytes(24).toString('base64url');
+      doc.tokenA = tokenA;
+      doc.status = 'PENDING';
+    }
+    await doc.save();
+
+    res.json({
+      partner: doc.toJSON(),
+      ...(tokenA ? { tokenA } : {}),
+    });
+  }),
+);
+
+ocpiAdminRouter.delete(
+  '/cpo/partners/:id',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const deleted = await OcpiConnection.findOneAndDelete({ _id: req.params.id, role: 'CPO' });
+    if (!deleted) throw notFound('OCPI CPO partner not found');
+    res.json({ ok: true });
   }),
 );
