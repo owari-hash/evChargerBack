@@ -146,7 +146,15 @@ transactionsRouter.get(
         filter.$and = [clientMatch];
       }
     }
-    if (q.chargePointId) filter.chargePointId = await requireChargePointRef(q.chargePointId);
+    let selectedStationOids: Types.ObjectId[] | null = null;
+    if (q.chargePointId) {
+      const rawIds = q.chargePointId.split(',').map((s) => s.trim()).filter(Boolean);
+      if (rawIds.length > 0) {
+        selectedStationOids = await Promise.all(rawIds.map((id) => requireChargePointRef(id)));
+        filter.chargePointId =
+          selectedStationOids.length === 1 ? selectedStationOids[0] : { $in: selectedStationOids };
+      }
+    }
     if (q.connectorId !== undefined) filter.connectorId = q.connectorId;
     if (q.idTag) filter.idTag = q.idTag;
     if (q.status) filter.status = q.status;
@@ -190,15 +198,22 @@ transactionsRouter.get(
       if (mappedLocs.length === 0) includeOcpi = false;
       else ocpiFilter.locationId = { $in: mappedLocs.map((l) => l.locationId) };
     }
-    if (includeOcpi && q.chargePointId) {
-      const cp = await ChargePoint.findById(filter.chargePointId).select('cpId').lean();
-      const mapped = cp
-        ? await OcpiLocation.findOne({ connectionCode: CHARGER_MN_CODE, mappedCpId: cp.cpId })
-            .select('locationId')
-            .lean()
-        : null;
-      if (!mapped) includeOcpi = false;
-      else ocpiFilter.locationId = mapped.locationId;
+    if (includeOcpi && selectedStationOids && selectedStationOids.length > 0) {
+      const cps = await ChargePoint.find({ _id: { $in: selectedStationOids } }).select('cpId').lean();
+      const selectedCpIds = cps.map((c) => c.cpId);
+      const mapped =
+        selectedCpIds.length > 0
+          ? await OcpiLocation.find({ connectionCode: CHARGER_MN_CODE, mappedCpId: { $in: selectedCpIds } })
+              .select('locationId')
+              .lean()
+          : [];
+      const mappedIds = mapped.map((l) => l.locationId);
+      const existingAllowed = (ocpiFilter.locationId as { $in?: string[] } | undefined)?.$in;
+      const finalIds = existingAllowed
+        ? mappedIds.filter((id) => existingAllowed.includes(id))
+        : mappedIds;
+      if (finalIds.length === 0) includeOcpi = false;
+      else ocpiFilter.locationId = finalIds.length === 1 ? finalIds[0] : { $in: finalIds };
     }
     if (includeOcpi && q.idTag) ocpiFilter['cdrToken.uid'] = q.idTag;
     if (includeOcpi && q.status) {
