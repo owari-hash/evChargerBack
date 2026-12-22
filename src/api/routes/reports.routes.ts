@@ -14,6 +14,10 @@ import {
   ReportPreset,
   ensureDefaultReportBankAccounts,
 } from '../../models/ReportPreset';
+import {
+  StationMonthlyElectricity,
+  StationProfitConfig,
+} from '../../models/StationProfitConfig';
 import { resolveSessionPayments, type SessionPaymentInfo } from '../../services/session-payment.service';
 import { maskPhone, resolveSessionDrivers, type SessionDriverInfo } from '../../services/session-driver.service';
 import { asyncHandler, requireAuth, validate } from '../middleware';
@@ -773,5 +777,161 @@ reportsRouter.delete(
     if (!isValidObjectId(id)) throw badRequest('Invalid bank account id');
     await ReportBankAccount.deleteOne({ _id: id });
     res.status(204).end();
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Persisted Station Profit Allocation Config & Monthly Electricity / Meter Readings
+// ---------------------------------------------------------------------------
+
+function resolveYearMonth(raw?: unknown): string {
+  if (typeof raw === 'string' && /^\d{4}-\d{2}$/.test(raw.trim())) {
+    return raw.trim();
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+reportsRouter.get(
+  '/profit-configs',
+  asyncHandler(async (req, res) => {
+    const yearMonth = resolveYearMonth(req.query.yearMonth);
+
+    let allowedCpIds: string[] | null = null;
+    if (req.user?.role === 'CLIENT' && req.user.clientId) {
+      const cps = await ChargePoint.find({ clientId: req.user.clientId }).select('_id').lean();
+      allowedCpIds = cps.map((c) => String(c._id));
+    }
+
+    const cpFilter = allowedCpIds ? { chargePointId: { $in: allowedCpIds } } : {};
+
+    const [configs, monthly, priorMonths] = await Promise.all([
+      StationProfitConfig.find(cpFilter).lean(),
+      StationMonthlyElectricity.find({ ...cpFilter, yearMonth }).lean(),
+      StationMonthlyElectricity.find({ ...cpFilter, yearMonth: { $lt: yearMonth } })
+        .sort({ yearMonth: -1 })
+        .lean(),
+    ]);
+
+    const previousReadings: Record<
+      string,
+      { yearMonth: string; dayCurr: number | null; peakCurr: number | null; nightCurr: number | null }
+    > = {};
+    for (const row of priorMonths) {
+      if (!previousReadings[row.chargePointId]) {
+        previousReadings[row.chargePointId] = {
+          yearMonth: row.yearMonth,
+          dayCurr: row.dayCurr ?? null,
+          peakCurr: row.peakCurr ?? null,
+          nightCurr: row.nightCurr ?? null,
+        };
+      }
+    }
+
+    res.json({
+      yearMonth,
+      configs: configs.map((c) => ({ ...c, id: String(c._id) })),
+      monthly: monthly.map((m) => ({ ...m, id: String(m._id) })),
+      previousReadings,
+    });
+  }),
+);
+
+const upsertProfitConfigSchema = z.object({
+  yearMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  useMeterCalc: z.boolean().default(false),
+  meterCoeff: z.number().min(1).default(40),
+  dayTariff: z.number().min(0).default(278),
+  peakTariff: z.number().min(0).default(417),
+  nightTariff: z.number().min(0).default(168),
+  vatPercent: z.number().min(0).default(10),
+  baseFeePct: z.number().min(0).max(100).default(1),
+  extraCost: z.number().min(0).default(0),
+  splits: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        name: z.string().trim().min(1),
+        percent: z.number().min(0).max(100),
+      }),
+    )
+    .default([]),
+  investment: z.number().min(0).default(0),
+  dayCost: z.number().min(0).default(0),
+  eveningCost: z.number().min(0).default(0),
+  nightCost: z.number().min(0).default(0),
+  dayPrev: z.number().min(0).nullable().optional().default(null),
+  dayCurr: z.number().min(0).nullable().optional().default(null),
+  dayDiff: z.number().min(0).default(0),
+  peakPrev: z.number().min(0).nullable().optional().default(null),
+  peakCurr: z.number().min(0).nullable().optional().default(null),
+  peakDiff: z.number().min(0).default(0),
+  nightPrev: z.number().min(0).nullable().optional().default(null),
+  nightCurr: z.number().min(0).nullable().optional().default(null),
+  nightDiff: z.number().min(0).default(0),
+});
+
+reportsRouter.put(
+  '/profit-configs/:chargePointId',
+  validate(upsertProfitConfigSchema, 'body'),
+  asyncHandler(async (req, res) => {
+    const { chargePointId } = req.params;
+    if (!chargePointId) throw badRequest('chargePointId is required');
+
+    if (req.user?.role === 'CLIENT') {
+      const cp = await ChargePoint.findById(chargePointId).select('clientId').lean();
+      if (!cp || String(cp.clientId) !== req.user.clientId) {
+        throw forbidden('Access denied to this station');
+      }
+    }
+
+    const body = req.body as z.infer<typeof upsertProfitConfigSchema>;
+    const yearMonth = resolveYearMonth(body.yearMonth);
+    const updatedBy = req.user?.email ?? req.user?.id ?? 'admin';
+
+    const [config, monthly] = await Promise.all([
+      StationProfitConfig.findOneAndUpdate(
+        { chargePointId },
+        {
+          $set: {
+            useMeterCalc: body.useMeterCalc,
+            meterCoeff: body.meterCoeff,
+            dayTariff: body.dayTariff,
+            peakTariff: body.peakTariff,
+            nightTariff: body.nightTariff,
+            vatPercent: body.vatPercent,
+            baseFeePct: body.baseFeePct,
+            extraCost: body.extraCost,
+            splits: body.splits,
+            investment: body.investment,
+            updatedBy,
+          },
+        },
+        { upsert: true, new: true },
+      ),
+      StationMonthlyElectricity.findOneAndUpdate(
+        { chargePointId, yearMonth },
+        {
+          $set: {
+            dayCost: body.dayCost,
+            eveningCost: body.eveningCost,
+            nightCost: body.nightCost,
+            dayPrev: body.dayPrev ?? null,
+            dayCurr: body.dayCurr ?? null,
+            dayDiff: body.dayDiff,
+            peakPrev: body.peakPrev ?? null,
+            peakCurr: body.peakCurr ?? null,
+            peakDiff: body.peakDiff,
+            nightPrev: body.nightPrev ?? null,
+            nightCurr: body.nightCurr ?? null,
+            nightDiff: body.nightDiff,
+            updatedBy,
+          },
+        },
+        { upsert: true, new: true },
+      ),
+    ]);
+
+    res.json({ config, monthly, yearMonth });
   }),
 );
