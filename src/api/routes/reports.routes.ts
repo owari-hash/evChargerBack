@@ -1,11 +1,14 @@
 import { Router } from 'express';
 import { isValidObjectId, Types } from 'mongoose';
 import { z } from 'zod';
+import { env } from '../../config/env';
 import { badRequest, forbidden } from '../../lib/errors';
 import { ChargePoint } from '../../models/ChargePoint';
 import { Client } from '../../models/Client';
 import { DriverUser } from '../../driver/store';
 import { IdTag } from '../../models/IdTag';
+import { OcpiLocation } from '../../models/OcpiLocation';
+import { OcpiSession } from '../../models/OcpiSession';
 import { Payment } from '../../models/Payment';
 import { Settlement } from '../../models/Settlement';
 import { Transaction } from '../../models/Transaction';
@@ -18,6 +21,7 @@ import {
   StationMonthlyElectricity,
   StationProfitConfig,
 } from '../../models/StationProfitConfig';
+import { CHARGER_MN_CODE } from '../../services/ocpi.service';
 import { resolveSessionPayments, type SessionPaymentInfo } from '../../services/session-payment.service';
 import { maskPhone, resolveSessionDrivers, type SessionDriverInfo } from '../../services/session-driver.service';
 import { asyncHandler, requireAuth, validate } from '../middleware';
@@ -81,22 +85,27 @@ reportsRouter.get(
 
     // Resolve station filter if passed
     let stationFilterId: Types.ObjectId | null = null;
+    let ocpiOnlyLocationId: string | null = null;
     if (q.chargePointId) {
-      const cp = await ChargePoint.findOne(
-        isValidObjectId(q.chargePointId)
-          ? { _id: q.chargePointId }
-          : { cpId: q.chargePointId },
-      ).lean();
-      if (!cp) throw badRequest('Charge point not found');
+      if (q.chargePointId.startsWith('ocpi-')) {
+        ocpiOnlyLocationId = q.chargePointId.slice('ocpi-'.length);
+      } else {
+        const cp = await ChargePoint.findOne(
+          isValidObjectId(q.chargePointId)
+            ? { _id: q.chargePointId }
+            : { cpId: q.chargePointId },
+        ).lean();
+        if (!cp) throw badRequest('Charge point not found');
 
-      if (req.user?.role === 'CLIENT') {
-        const isOwner = String(cp.clientId ?? '') === String(targetClientId);
-        const isLinked = (cp.linkedClientIds ?? []).some(
-          (cid) => String(cid) === String(targetClientId),
-        );
-        if (!isOwner && !isLinked) throw forbidden('Access denied for this station');
+        if (req.user?.role === 'CLIENT') {
+          const isOwner = String(cp.clientId ?? '') === String(targetClientId);
+          const isLinked = (cp.linkedClientIds ?? []).some(
+            (cid) => String(cid) === String(targetClientId),
+          );
+          if (!isOwner && !isLinked) throw forbidden('Access denied for this station');
+        }
+        stationFilterId = cp._id as Types.ObjectId;
       }
-      stationFilterId = cp._id as Types.ObjectId;
     }
 
     // Build transaction query
@@ -123,6 +132,9 @@ reportsRouter.get(
 
     if (stationFilterId) {
       txMatch.chargePointId = stationFilterId;
+    } else if (ocpiOnlyLocationId) {
+      // Filtered specifically to an OCPI location; match nothing in native Transaction
+      txMatch._id = null;
     }
 
     // Aggregate sessions grouped by station
@@ -295,13 +307,11 @@ reportsRouter.get(
       gross: 0,
     };
 
-    const totalEnergyWh = rawTotals.energyWh ?? 0;
-    const totalEnergyKwh = round2(totalEnergyWh / 1000);
-    const totalGross = round2(rawTotals.gross ?? 0);
-    const totalFee = round2(rawTotals.feeAmount ?? 0);
-    const totalNet = round2(totalGross - totalFee);
-    const totalSessions = rawTotals.sessions ?? 0;
-    const outstanding = round2(totalNet - paidTotal);
+    let totalEnergyWh = rawTotals.energyWh ?? 0;
+    let totalEnergyKwh = round2(totalEnergyWh / 1000);
+    let totalGross = round2(rawTotals.gross ?? 0);
+    let totalFee = round2(rawTotals.feeAmount ?? 0);
+    let totalSessions = rawTotals.sessions ?? 0;
 
     // Format stations with calculation formulas
     const stations = (aggregateResult?.byStation ?? []).map((s: any) => {
@@ -356,6 +366,50 @@ reportsRouter.get(
         },
       };
     });
+
+    // Include any native ChargePoints with 0 sessions in the period
+    if (!ocpiOnlyLocationId) {
+      const cpFilter: Record<string, unknown> = {};
+      if (stationFilterId) {
+        cpFilter._id = stationFilterId;
+      } else if (targetClientId) {
+        const clientOid = new Types.ObjectId(targetClientId);
+        cpFilter.$or = [{ clientId: clientOid }, { linkedClientIds: clientOid }];
+      }
+      const allCps = await ChargePoint.find(cpFilter)
+        .select('_id cpId name address tariffPerKwh feePercent')
+        .lean();
+      const seenStationIds = new Set(stations.map((s: any) => String(s.chargePointId)));
+      for (const cp of allCps) {
+        const idStr = String(cp._id);
+        if (seenStationIds.has(idStr)) continue;
+        const feePct = cp.feePercent ?? clientInfo?.feePercent ?? 0;
+        stations.push({
+          chargePointId: idStr,
+          cpId: cp.cpId ?? idStr,
+          name: cp.name ?? cp.cpId ?? 'Станц',
+          address: cp.address ?? '',
+          tariffPerKwh: cp.tariffPerKwh ?? 0,
+          sessionsCount: 0,
+          energyWh: 0,
+          energyKwh: 0,
+          energyCost: 0,
+          feePercent: feePct,
+          feeAmount: 0,
+          gross: 0,
+          clientNet: 0,
+          sessions: [],
+          formula: {
+            kwhFormula: '0 Вт.ц ÷ 1,000 = 0 кВт.ц',
+            grossFormula: `0 кВт.ц × ${cp.tariffPerKwh ?? 0}₮ = 0₮`,
+            feeFormula: `0₮ × ${feePct}% = 0₮`,
+            energyCostFormula: '0₮',
+            netFormula: '0₮',
+            summaryDisplay: 'Цэнэглэлт байхгүй',
+          },
+        });
+      }
+    }
 
     // Format daily breakdown
     const daily = (aggregateResult?.byDate ?? []).map((d: any) => {
@@ -421,6 +475,227 @@ reportsRouter.get(
         ...driverFields(driverByTag.get(tx.idTag)),
       };
     });
+
+    // Include OCPI (charger.mn) completed sessions & locations when enabled
+    if (env.OCPI_ENABLED && !stationFilterId) {
+      let includeOcpi = true;
+      const ocpiLocFilter: Record<string, unknown> = { connectionCode: CHARGER_MN_CODE };
+      if (targetClientId) {
+        const clientOid = new Types.ObjectId(targetClientId);
+        const clientCps = await ChargePoint.find({
+          $or: [{ clientId: clientOid }, { linkedClientIds: clientOid }],
+        })
+          .select('cpId')
+          .lean();
+        const cpIds = clientCps.map((c) => c.cpId);
+        if (cpIds.length === 0) {
+          includeOcpi = false;
+        } else {
+          ocpiLocFilter.mappedCpId = { $in: cpIds };
+        }
+      }
+      if (ocpiOnlyLocationId) {
+        ocpiLocFilter.locationId = ocpiOnlyLocationId;
+      }
+
+      if (includeOcpi) {
+        const ocpiLocs = await OcpiLocation.find(ocpiLocFilter).lean();
+        const allowedLocIds = ocpiLocs.map((l) => l.locationId);
+        const locById = new Map(ocpiLocs.map((l) => [l.locationId, l]));
+
+        const ocpiSessionFilter: Record<string, unknown> = {
+          connectionCode: CHARGER_MN_CODE,
+          status: 'COMPLETED',
+        };
+        if (targetClientId || ocpiOnlyLocationId) {
+          if (allowedLocIds.length === 0) {
+            ocpiSessionFilter.locationId = '__none__';
+          } else {
+            ocpiSessionFilter.locationId = { $in: allowedLocIds };
+          }
+        }
+        if (Object.keys(stop).length > 0) {
+          ocpiSessionFilter.$or = [
+            { endDateTime: stop },
+            { endDateTime: null, lastUpdated: stop },
+            { endDateTime: { $exists: false }, lastUpdated: stop },
+          ];
+        }
+
+        const ocpiSessions = await OcpiSession.find(ocpiSessionFilter)
+          .sort({ endDateTime: -1, lastUpdated: -1 })
+          .lean();
+
+        const ocpiByStation = new Map<
+          string,
+          {
+            locationId: string;
+            name: string;
+            address: string;
+            sessionsCount: number;
+            energyWh: number;
+            gross: number;
+            sessions: any[];
+          }
+        >();
+        const dailyMap = new Map<string, any>(daily.map((d: any) => [d.date, d]));
+        const connectorMap = new Map<string, any>(
+          connectors.map((c: any) => [`${c.chargePointId}:${c.connectorId}`, c]),
+        );
+
+        for (const s of ocpiSessions) {
+          const locId = s.locationId || 'unknown';
+          const loc = locById.get(locId);
+          const stationKey = `ocpi-${locId}`;
+          const stationName = `${loc?.customName || loc?.name || locId} (charger.mn)`;
+          const kwh = round2(s.priceAdjusted?.real_kwh ?? s.kwh ?? s.stopKw ?? 0);
+          const wh = Math.round(kwh * 1000);
+          const cost = round2(s.priceAdjusted?.real_amount ?? s.totalCost?.incl_vat ?? s.stopPrice ?? 0);
+          const stopDt = s.endDateTime ?? s.lastUpdated ?? s.startDateTime ?? new Date();
+          const connectorNum = Number.parseInt(String(s.connectorId ?? '1'), 10) || 1;
+          const idTag = (s.cdrToken as { uid?: string } | undefined)?.uid ?? '';
+
+          totalSessions += 1;
+          totalEnergyWh += wh;
+          totalEnergyKwh = round2(totalEnergyKwh + kwh);
+          totalGross = round2(totalGross + cost);
+
+          const stAgg = ocpiByStation.get(stationKey) ?? {
+            locationId: locId,
+            name: stationName,
+            address: loc?.address ?? '',
+            sessionsCount: 0,
+            energyWh: 0,
+            gross: 0,
+            sessions: [],
+          };
+          stAgg.sessionsCount += 1;
+          stAgg.energyWh += wh;
+          stAgg.gross = round2(stAgg.gross + cost);
+
+          const mappedSession = {
+            id: String(s._id),
+            chargePointId: stationKey,
+            cpId: loc?.mappedCpId || locId,
+            stationName,
+            connectorId: connectorNum,
+            idTag,
+            vehicleModel: undefined,
+            startTimestamp: s.startDateTime ?? stopDt,
+            stopTimestamp: stopDt,
+            energyWh: wh,
+            energyKwh: kwh,
+            tariffPerKwh: kwh > 0 ? Math.round(cost / kwh) : 0,
+            energyCost: cost,
+            feePercent: 0,
+            feeAmount: 0,
+            cost,
+            clientNet: cost,
+            paymentMethod: 'WALLET',
+            walletPaid: cost,
+            directPaid: 0,
+            driverName: '',
+            driverPhone: '',
+          };
+          stAgg.sessions.push(mappedSession);
+          ocpiByStation.set(stationKey, stAgg);
+
+          if (recentSessions.length < SUMMARY_SESSION_LIMIT) {
+            recentSessions.push(mappedSession);
+          }
+
+          const ubDate = new Date(new Date(stopDt).getTime() + 8 * 60 * 60 * 1000)
+            .toISOString()
+            .slice(0, 10);
+          const dRow = dailyMap.get(ubDate) ?? {
+            date: ubDate,
+            sessionsCount: 0,
+            energyWh: 0,
+            energyKwh: 0,
+            gross: 0,
+            fee: 0,
+            net: 0,
+          };
+          dRow.sessionsCount += 1;
+          dRow.energyWh += wh;
+          dRow.energyKwh = round2(dRow.energyKwh + kwh);
+          dRow.gross = round2(dRow.gross + cost);
+          dRow.net = round2(dRow.net + cost);
+          dailyMap.set(ubDate, dRow);
+
+          const connKey = `${stationKey}:${connectorNum}`;
+          const cRow = connectorMap.get(connKey) ?? {
+            chargePointId: stationKey,
+            connectorId: connectorNum,
+            cpId: loc?.mappedCpId || locId,
+            stationName,
+            sessionsCount: 0,
+            energyKwh: 0,
+            gross: 0,
+            fee: 0,
+            net: 0,
+          };
+          cRow.sessionsCount += 1;
+          cRow.energyKwh = round2(cRow.energyKwh + kwh);
+          cRow.gross = round2(cRow.gross + cost);
+          cRow.net = round2(cRow.net + cost);
+          connectorMap.set(connKey, cRow);
+        }
+
+        for (const loc of ocpiLocs) {
+          const stationKey = `ocpi-${loc.locationId}`;
+          if (!ocpiByStation.has(stationKey)) {
+            ocpiByStation.set(stationKey, {
+              locationId: loc.locationId,
+              name: `${loc.customName || loc.name || loc.locationId} (charger.mn)`,
+              address: loc.address ?? '',
+              sessionsCount: 0,
+              energyWh: 0,
+              gross: 0,
+              sessions: [],
+            });
+          }
+        }
+
+        for (const [stationKey, st] of ocpiByStation.entries()) {
+          const kwh = round2(st.energyWh / 1000);
+          stations.push({
+            chargePointId: stationKey,
+            cpId: locById.get(st.locationId)?.mappedCpId || st.locationId,
+            name: st.name,
+            address: st.address,
+            tariffPerKwh: 0,
+            sessionsCount: st.sessionsCount,
+            energyWh: st.energyWh,
+            energyKwh: kwh,
+            energyCost: st.gross,
+            feePercent: 0,
+            feeAmount: 0,
+            gross: st.gross,
+            clientNet: st.gross,
+            sessions: st.sessions,
+            formula: {
+              kwhFormula: `${st.energyWh} Вт.ц ÷ 1,000 = ${kwh} кВт.ц`,
+              grossFormula: `${st.gross}₮ (OCPI роуминг)`,
+              feeFormula: '0₮',
+              energyCostFormula: `${st.gross}₮`,
+              netFormula: `${st.gross}₮`,
+              summaryDisplay: `OCPI (charger.mn): ${st.gross.toLocaleString()}₮`,
+            },
+          });
+        }
+
+        stations.sort((a: any, b: any) => (b.gross ?? 0) - (a.gross ?? 0));
+        daily.splice(0, daily.length, ...[...dailyMap.values()].sort((a, b) => a.date.localeCompare(b.date)));
+        connectors.splice(0, connectors.length, ...[...connectorMap.values()].sort((a, b) => b.gross - a.gross));
+        recentSessions.sort(
+          (a: any, b: any) => new Date(b.stopTimestamp).getTime() - new Date(a.stopTimestamp).getTime(),
+        );
+      }
+    }
+
+    const totalNet = round2(totalGross - totalFee);
+    const outstanding = round2(totalNet - paidTotal);
 
     // Breakdown by payment method, over the sessions returned above.
     const byPaymentMap = new Map<
