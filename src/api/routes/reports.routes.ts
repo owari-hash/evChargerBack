@@ -477,10 +477,17 @@ reportsRouter.get(
     });
 
     // Include OCPI (charger.mn) completed sessions & locations when enabled
-    if (env.OCPI_ENABLED && !stationFilterId) {
+    if (env.OCPI_ENABLED) {
       let includeOcpi = true;
       const ocpiLocFilter: Record<string, unknown> = { connectionCode: CHARGER_MN_CODE };
-      if (targetClientId) {
+      if (stationFilterId) {
+        const filteredNative = stations.find((s: any) => String(s.chargePointId) === String(stationFilterId));
+        if (filteredNative?.cpId) {
+          ocpiLocFilter.mappedCpId = filteredNative.cpId;
+        } else {
+          includeOcpi = false;
+        }
+      } else if (targetClientId) {
         const clientOid = new Types.ObjectId(targetClientId);
         const clientCps = await ChargePoint.find({
           $or: [{ clientId: clientOid }, { linkedClientIds: clientOid }],
@@ -502,12 +509,15 @@ reportsRouter.get(
         const ocpiLocs = await OcpiLocation.find(ocpiLocFilter).lean();
         const allowedLocIds = ocpiLocs.map((l) => l.locationId);
         const locById = new Map(ocpiLocs.map((l) => [l.locationId, l]));
+        const nativeByCpId = new Map<string, any>(
+          stations.filter((s: any) => s.cpId).map((s: any) => [String(s.cpId), s]),
+        );
 
         const ocpiSessionFilter: Record<string, unknown> = {
           connectionCode: CHARGER_MN_CODE,
           status: 'COMPLETED',
         };
-        if (targetClientId || ocpiOnlyLocationId) {
+        if (stationFilterId || targetClientId || ocpiOnlyLocationId) {
           if (allowedLocIds.length === 0) {
             ocpiSessionFilter.locationId = '__none__';
           } else {
@@ -546,8 +556,13 @@ reportsRouter.get(
         for (const s of ocpiSessions) {
           const locId = s.locationId || 'unknown';
           const loc = locById.get(locId);
-          const stationKey = `ocpi-${locId}`;
-          const stationName = `${loc?.customName || loc?.name || locId} (charger.mn)`;
+          const mappedNative = loc?.mappedCpId ? nativeByCpId.get(loc.mappedCpId) : undefined;
+          const targetStationId = mappedNative ? String(mappedNative.chargePointId) : `ocpi-${locId}`;
+          const targetCpId = mappedNative ? String(mappedNative.cpId) : loc?.mappedCpId || locId;
+          const targetName = mappedNative
+            ? String(mappedNative.name)
+            : `${loc?.customName || loc?.name || locId} (charger.mn)`;
+
           const kwh = round2(s.priceAdjusted?.real_kwh ?? s.kwh ?? s.stopKw ?? 0);
           const wh = Math.round(kwh * 1000);
           const cost = round2(s.priceAdjusted?.real_amount ?? s.totalCost?.incl_vat ?? s.stopPrice ?? 0);
@@ -560,24 +575,11 @@ reportsRouter.get(
           totalEnergyKwh = round2(totalEnergyKwh + kwh);
           totalGross = round2(totalGross + cost);
 
-          const stAgg = ocpiByStation.get(stationKey) ?? {
-            locationId: locId,
-            name: stationName,
-            address: loc?.address ?? '',
-            sessionsCount: 0,
-            energyWh: 0,
-            gross: 0,
-            sessions: [],
-          };
-          stAgg.sessionsCount += 1;
-          stAgg.energyWh += wh;
-          stAgg.gross = round2(stAgg.gross + cost);
-
           const mappedSession = {
             id: String(s._id),
-            chargePointId: stationKey,
-            cpId: loc?.mappedCpId || locId,
-            stationName,
+            chargePointId: targetStationId,
+            cpId: targetCpId,
+            stationName: targetName,
             connectorId: connectorNum,
             idTag,
             vehicleModel: undefined,
@@ -597,8 +599,32 @@ reportsRouter.get(
             driverName: '',
             driverPhone: '',
           };
-          stAgg.sessions.push(mappedSession);
-          ocpiByStation.set(stationKey, stAgg);
+
+          if (mappedNative) {
+            // Merge into existing native ChargePoint row (avoid duplicate station rows)
+            mappedNative.sessionsCount += 1;
+            mappedNative.energyWh += wh;
+            mappedNative.energyKwh = round2(mappedNative.energyWh / 1000);
+            mappedNative.gross = round2((mappedNative.gross ?? 0) + cost);
+            mappedNative.energyCost = round2((mappedNative.energyCost ?? 0) + cost);
+            mappedNative.clientNet = round2((mappedNative.clientNet ?? 0) + cost);
+            mappedNative.sessions.push(mappedSession);
+          } else {
+            const stAgg = ocpiByStation.get(targetStationId) ?? {
+              locationId: locId,
+              name: targetName,
+              address: loc?.address ?? '',
+              sessionsCount: 0,
+              energyWh: 0,
+              gross: 0,
+              sessions: [],
+            };
+            stAgg.sessionsCount += 1;
+            stAgg.energyWh += wh;
+            stAgg.gross = round2(stAgg.gross + cost);
+            stAgg.sessions.push(mappedSession);
+            ocpiByStation.set(targetStationId, stAgg);
+          }
 
           if (recentSessions.length < SUMMARY_SESSION_LIMIT) {
             recentSessions.push(mappedSession);
@@ -623,12 +649,12 @@ reportsRouter.get(
           dRow.net = round2(dRow.net + cost);
           dailyMap.set(ubDate, dRow);
 
-          const connKey = `${stationKey}:${connectorNum}`;
+          const connKey = `${targetStationId}:${connectorNum}`;
           const cRow = connectorMap.get(connKey) ?? {
-            chargePointId: stationKey,
+            chargePointId: targetStationId,
             connectorId: connectorNum,
-            cpId: loc?.mappedCpId || locId,
-            stationName,
+            cpId: targetCpId,
+            stationName: targetName,
             sessionsCount: 0,
             energyKwh: 0,
             gross: 0,
@@ -642,7 +668,9 @@ reportsRouter.get(
           connectorMap.set(connKey, cRow);
         }
 
+        // Only add unmapped OCPI locations that don't already have a native ChargePoint row
         for (const loc of ocpiLocs) {
+          if (loc.mappedCpId && nativeByCpId.has(loc.mappedCpId)) continue;
           const stationKey = `ocpi-${loc.locationId}`;
           if (!ocpiByStation.has(stationKey)) {
             ocpiByStation.set(stationKey, {
@@ -1070,20 +1098,13 @@ function resolveYearMonth(raw?: unknown): string {
 reportsRouter.get(
   '/profit-configs',
   asyncHandler(async (req, res) => {
+    if (req.user?.role === 'CLIENT') throw forbidden('Admin only');
     const yearMonth = resolveYearMonth(req.query.yearMonth);
 
-    let allowedCpIds: string[] | null = null;
-    if (req.user?.role === 'CLIENT' && req.user.clientId) {
-      const cps = await ChargePoint.find({ clientId: req.user.clientId }).select('_id').lean();
-      allowedCpIds = cps.map((c) => String(c._id));
-    }
-
-    const cpFilter = allowedCpIds ? { chargePointId: { $in: allowedCpIds } } : {};
-
     const [configs, monthly, priorMonths] = await Promise.all([
-      StationProfitConfig.find(cpFilter).lean(),
-      StationMonthlyElectricity.find({ ...cpFilter, yearMonth }).lean(),
-      StationMonthlyElectricity.find({ ...cpFilter, yearMonth: { $lt: yearMonth } })
+      StationProfitConfig.find({}).lean(),
+      StationMonthlyElectricity.find({ yearMonth }).lean(),
+      StationMonthlyElectricity.find({ yearMonth: { $lt: yearMonth } })
         .sort({ yearMonth: -1 })
         .lean(),
     ]);
@@ -1154,10 +1175,7 @@ reportsRouter.put(
     if (!chargePointId) throw badRequest('chargePointId is required');
 
     if (req.user?.role === 'CLIENT') {
-      const cp = await ChargePoint.findById(chargePointId).select('clientId').lean();
-      if (!cp || String(cp.clientId) !== req.user.clientId) {
-        throw forbidden('Access denied to this station');
-      }
+      throw forbidden('Admin only');
     }
 
     const body = req.body as z.infer<typeof upsertProfitConfigSchema>;
