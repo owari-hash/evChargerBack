@@ -21,16 +21,21 @@ const notConfigured = () => new DriverError(503, 'Google Maps тохируула
 
 /** Night styling for the dark theme, close to the app's emerald-black palette. */
 const DARK_STYLE = [
-  { elementType: 'geometry', stylers: [{ color: '#0b1512' }] },
-  { elementType: 'labels.text.fill', stylers: [{ color: '#8fa79c' }] },
-  { elementType: 'labels.text.stroke', stylers: [{ color: '#050c0a' }] },
+  // Lifted well off black so streets, blocks and water stay readable at night.
+  { elementType: 'geometry', stylers: [{ color: '#1d2b27' }] },
+  { elementType: 'labels.text.fill', stylers: [{ color: '#c9dbd2' }] },
+  { elementType: 'labels.text.stroke', stylers: [{ color: '#101a17' }] },
   { featureType: 'poi', stylers: [{ visibility: 'off' }] },
-  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1a2a24' }] },
-  { featureType: 'road.arterial', elementType: 'geometry', stylers: [{ color: '#22362e' }] },
-  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#2b4439' }] },
+  { featureType: 'poi.park', stylers: [{ visibility: 'on' }] },
+  { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#1f3b2e' }] },
+  { featureType: 'poi.park', elementType: 'labels', stylers: [{ visibility: 'off' }] },
+  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#3a524a' }] },
+  { featureType: 'road.arterial', elementType: 'geometry', stylers: [{ color: '#4a665c' }] },
+  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#5f8274' }] },
   { featureType: 'transit', stylers: [{ visibility: 'off' }] },
-  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#06231c' }] },
-  { featureType: 'landscape.man_made', elementType: 'geometry', stylers: [{ color: '#0f1c18' }] },
+  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#173f4a' }] },
+  { featureType: 'landscape.man_made', elementType: 'geometry', stylers: [{ color: '#25352f' }] },
+  { featureType: 'administrative', elementType: 'geometry.stroke', stylers: [{ color: '#4f6b61' }] },
 ];
 
 interface TileSession {
